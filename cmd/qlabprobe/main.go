@@ -122,7 +122,7 @@ func run(ctx context.Context) error {
 		}
 		slices.Sort(now)
 		if !slices.Equal(was, now) {
-			p.logf("POLL   %d playing", len(now))
+			p.logf("POLL   %d playing, %s", len(now), p.nested(ctx))
 			for _, id := range now {
 				p.logf("       %s %s", p.label(ctx, id), p.playing(ctx, id))
 			}
@@ -134,6 +134,29 @@ func run(ctx context.Context) error {
 			was = now
 		}
 	}
+}
+
+// nested tells whether QLab lists the children of a playing group by
+// themselves, inside the group, or both.
+func (p *probe) nested(ctx context.Context) string {
+	type node struct {
+		UniqueID string
+		Cues     []node
+	}
+	var deep []node
+	if err := p.ask(ctx, &deep, "/runningOrPausedCues/uniqueIDs"); err != nil {
+		return err.Error()
+	}
+	inside := 0
+	var walk func([]node)
+	walk = func(ns []node) {
+		for _, n := range ns {
+			inside += len(n.Cues)
+			walk(n.Cues)
+		}
+	}
+	walk(deep)
+	return fmt.Sprintf("or %d with %d nested inside them", len(deep), inside)
 }
 
 // measure times the requests a state model would lean on.
