@@ -3,8 +3,9 @@
 // starts, stops or changes anything. It prints cue types, but no
 // numbers, names, notes or file paths.
 //
-//	qlabprobe                                       # front workspace on this Mac, for 2 minutes
-//	qlabprobe -target 10.0.1.20 -passcode 1234 -for 5m
+//	qlabprobe                                       # the only QLab on the network, for 2 minutes
+//	qlabprobe -target 10.0.1.20:53000 -passcode 1234 -for 5m
+//	qlabprobe -model                                # what package model makes of it instead
 package main
 
 import (
@@ -21,16 +22,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/andreasvidhammer/qlabkit-go/cmd/internal/pick"
 	"github.com/andreasvidhammer/qlabkit-go/osc"
 	"github.com/andreasvidhammer/qlabkit-go/qlab"
 	"github.com/andreasvidhammer/qlabkit-go/qlabmsg"
 )
 
 var (
-	target   = flag.String("target", "127.0.0.1", "QLab's address")
+	target   = flag.String("target", "", "QLab's address; empty looks for it on the network")
 	scope    = flag.String("workspace", "", "workspace ID; empty means the front one")
 	passcode = flag.String("passcode", "", "")
 	duration = flag.Duration("for", 2*time.Minute, "how long to listen")
+	useModel = flag.Bool("model", false, "follow the workspace with package model, and check the result against a fresh read")
 	every    = flag.Duration("poll", 250*time.Millisecond, "how often to ask what is playing")
 )
 
@@ -56,13 +59,16 @@ func main() {
 }
 
 func run(ctx context.Context) error {
-	t, err := qlab.ParseTarget(*target)
+	t, err := pick.Target(ctx, *target)
 	if err != nil {
 		return err
 	}
 	opts := qlab.Options{Passcode: *passcode, Require: qlab.Access{View: true}}
 	if *scope != "" {
 		opts.Scope = qlab.WorkspaceID(*scope)
+	}
+	if *useModel {
+		return follow(ctx, t, opts)
 	}
 	p := &probe{start: time.Now(), labels: map[string]string{}}
 	updates := make(chan osc.Message, 10000)

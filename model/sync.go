@@ -1,0 +1,463 @@
+package model
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"slices"
+	"time"
+
+	"github.com/andreasvidhammer/qlabkit-go/qlab"
+	"github.com/andreasvidhammer/qlabkit-go/qlabmsg"
+)
+
+// work is what the next batch has to look at. Being sets, it stays small
+// however many updates arrive.
+type work struct {
+	all, tree, now, settings bool
+	cues                     map[string]bool
+	heads                    map[string]string // list -> playhead
+	load                     map[string][]string
+	waiting, full            []chan error
+}
+
+func (w *work) empty() bool {
+	return !w.all && !w.tree && !w.now && !w.settings && len(w.cues) == 0 && len(w.heads) == 0
+}
+
+func (w *work) cue(id string) {
+	if w.cues == nil {
+		w.cues = map[string]bool{}
+	}
+	w.cues[id] = true
+}
+
+// more adds properties to load for a cue.
+func (w *work) more(id string, keys []string) {
+	if w.load == nil {
+		w.load = map[string][]string{}
+	}
+	w.load[id] = append(w.load[id], keys...)
+}
+
+func (w *work) head(list, cue string) {
+	if w.heads == nil {
+		w.heads = map[string]string{}
+	}
+	w.heads[list] = cue
+}
+
+// run is the only goroutine that builds snapshots.
+func (m *Model) run() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { <-m.sess.Done(); cancel() }()
+	opened := false
+	for {
+		select {
+		case <-m.wake:
+		case <-ctx.Done():
+			m.offline()
+			return
+		}
+		m.settle(ctx)
+		w, down := m.take()
+		if down || m.sess.State() != qlab.Connected {
+			m.offline()
+			m.putBack(w) // Connected wakes us again
+			continue
+		}
+		if g := m.sess.Grants(); len(g) > 0 && g[0].WorkspaceID != m.ws {
+			m.end(ErrWorkspaceChanged)
+			continue
+		}
+		retry, err := m.batch(ctx, w)
+		if err != nil { // the connection, or an answer that never came
+			m.offline()
+			if !opened {
+				for _, c := range w.waiting {
+					c <- err // Open gives up on the first failure
+				}
+				return
+			}
+			w.all = true
+			m.putBack(w)
+			if m.sess.State() == qlab.Connected {
+				time.AfterFunc(retryAfter, func() { poke(m.wake) })
+			}
+			continue
+		}
+		if !opened && m.opts.Playback > 0 {
+			go m.followPlayback(ctx)
+		}
+		opened = true
+		for _, c := range w.waiting {
+			c <- nil
+		}
+		m.full = append(m.full, w.full...)
+		if len(m.fill) > 0 {
+			m.add(func(w *work) { w.now = true })
+		} else {
+			for _, c := range m.full {
+				c <- nil
+			}
+			m.full = nil
+		}
+		if len(retry) > 0 {
+			time.AfterFunc(retryAfter, func() {
+				m.add(func(w *work) {
+					for _, id := range retry {
+						w.cue(id)
+					}
+				})
+			})
+		}
+	}
+}
+
+// settle waits until updates have been quiet for Debounce, or 1s in all.
+func (m *Model) settle(ctx context.Context) {
+	for {
+		m.mu.Lock()
+		now, left := m.todo.now, time.Second-time.Since(m.since)
+		m.mu.Unlock()
+		if now || left <= 0 {
+			return
+		}
+		select {
+		case <-m.wake:
+		case <-time.After(min(left, m.opts.Debounce)):
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// take empties the to-do set. down is true from the moment a connection is lost
+// until the next one has subscribed: until then nothing read can be trusted to
+// stay current.
+func (m *Model) take() (w work, down bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	w, m.todo = m.todo, work{}
+	return w, m.down
+}
+
+func (m *Model) putBack(w work) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := &m.todo
+	n.all, n.tree = n.all || w.all, n.tree || w.tree
+	n.settings = n.settings || w.settings
+	n.waiting = append(n.waiting, w.waiting...)
+	n.full = append(n.full, w.full...)
+	for id := range w.cues {
+		n.cue(id)
+	}
+	for l, h := range w.heads {
+		if _, newer := n.heads[l]; !newer {
+			n.head(l, h)
+		}
+	}
+	for id, keys := range w.load {
+		n.more(id, keys)
+	}
+}
+
+// draft is the snapshot being built. cues is copied from the last one, and a
+// cue is copied before it is changed.
+type draft struct {
+	old   *Snapshot
+	lists []string
+	cues  map[string]*Cue
+}
+
+func (d *draft) edit(id string) *Cue {
+	c := d.cues[id]
+	if c == d.old.cues[id] {
+		n := *c
+		n.props = maps.Clone(c.props)
+		c, d.cues[id] = &n, &n
+	}
+	return c
+}
+
+// batch reads what w asks for and publishes the result. It returns the cues
+// to try again: they are in the tree, but QLab wouldn't answer for them.
+func (m *Model) batch(ctx context.Context, w work) (retry []string, err error) {
+	old := m.snap.Load()
+	d := &draft{old: old, lists: old.lists, cues: maps.Clone(old.cues)}
+	for id, keys := range w.load {
+		all := slices.Concat(m.extra[id], keys)
+		slices.Sort(all)
+		m.extra[id] = slices.Compact(all)
+	}
+	tree := w.all || w.tree
+	read := slices.Collect(maps.Keys(w.cues))
+	if !tree {
+		if tree, err = m.reshaped(ctx, d, read); err != nil {
+			return nil, err
+		}
+	}
+	settings := old.settings
+	if w.all || w.settings {
+		if settings, err = m.readSettings(ctx); err != nil {
+			return nil, err
+		}
+	}
+	for { // once, or twice if a cue turns out to be gone
+		if tree {
+			added, err := m.readTree(ctx, d)
+			if err != nil {
+				return nil, err
+			}
+			if !w.all {
+				read = append(read, added...)
+			}
+		}
+		if w.all {
+			m.fill = m.wanted(d)
+			w.all = false
+		}
+		m.fill = slices.DeleteFunc(m.fill, func(id string) bool { return slices.Contains(read, id) })
+		n := min(chunk, len(m.fill))
+		read = append(read, m.fill[:n]...)
+		m.fill = m.fill[n:]
+		refused, err := m.readProps(ctx, d, read)
+		if err != nil {
+			return nil, err
+		}
+		if len(refused) == 0 || tree {
+			retry = refused
+			break
+		}
+		tree, read = true, nil
+	}
+	for l, h := range w.heads {
+		if d.cues[l] != nil {
+			d.edit(l).props["playheadID"], _ = json.Marshal(h)
+		}
+	}
+	for id, c := range d.cues { // keep the old pointer if nothing differs
+		if o := old.cues[id]; o != nil && o != c && o.equal(c) {
+			d.cues[id] = o
+		}
+	}
+	for id := range m.extra {
+		if d.cues[id] == nil {
+			delete(m.extra, id)
+		}
+	}
+	st := Live
+	if len(m.fill) > 0 {
+		st = Loading
+	}
+	m.publish(func(s *Snapshot) bool {
+		s.status, s.at, s.lists, s.cues, s.settings = st, time.Now(), d.lists, d.cues, settings
+		return true
+	})
+	return retry, nil
+}
+
+// retryAfter is how long to wait before reading something again that failed.
+const retryAfter = time.Second
+
+// chunk is how many cues are read in the background at a time: few enough
+// that a Load or a live update never waits long behind them.
+const chunk = 32
+
+// wanted lists, in show order, the cues that need more than the tree gave.
+func (m *Model) wanted(d *draft) (ids []string) {
+	for c := range (&Snapshot{lists: d.lists, cues: d.cues}).All() {
+		if len(m.opts.Keys) > 0 || len(m.extra[c.ID]) > 0 || c.ParentID == "" {
+			ids = append(ids, c.ID)
+		}
+	}
+	return ids
+}
+
+func (m *Model) readSettings(ctx context.Context) (map[string]json.RawMessage, error) {
+	out := map[string]json.RawMessage{}
+	for _, a := range m.opts.Settings {
+		var v json.RawMessage
+		if err := m.read(ctx, &v, a); err != nil && !errors.Is(err, qlabmsg.ErrFailed) {
+			return nil, err
+		}
+		if v != nil { // nil if this QLab doesn't have it
+			out[a] = v
+		}
+	}
+	return out, nil
+}
+
+// publish replaces the snapshot with an edited copy of itself, unless edit
+// returns false.
+func (m *Model) publish(edit func(*Snapshot) bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := *m.snap.Load()
+	if !edit(&s) {
+		return
+	}
+	m.snap.Store(&s)
+	close(m.news)
+	m.news = make(chan struct{})
+}
+
+// offline publishes that the snapshot may be out of date. What was playing is
+// dropped, since nobody knows if it still is.
+func (m *Model) offline() {
+	m.publish(func(s *Snapshot) bool {
+		s.status, s.playing = Offline, nil
+		return true
+	})
+}
+
+// reshaped reports whether the tree has to be read again: a cue is new to us,
+// or a container's children are no longer the ones we know.
+func (m *Model) reshaped(ctx context.Context, d *draft, ids []string) (bool, error) {
+	for _, id := range ids {
+		c := d.cues[id]
+		if c == nil {
+			return true, nil
+		}
+		if t := c.Type(); t != "Group" && t != "Cue List" && t != "Cart" {
+			continue
+		}
+		var kids []struct{ UniqueID string }
+		err := m.read(ctx, &kids, "/cue_id/"+id+"/children/uniqueIDs/shallow")
+		if errors.Is(err, qlabmsg.ErrFailed) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !slices.EqualFunc(kids, c.children, func(k struct{ UniqueID string }, id string) bool { return k.UniqueID == id }) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// readTree replaces d's tree with QLab's, in one request, so that a cue is
+// never seen in two places or none. It returns the cues that are new.
+func (m *Model) readTree(ctx context.Context, d *draft) (added []string, err error) {
+	var lists []map[string]json.RawMessage
+	if err := m.read(ctx, &lists, "/cueLists"); err != nil {
+		return nil, err
+	}
+	was := d.cues
+	d.cues = make(map[string]*Cue, len(was))
+	var walk func(cs []map[string]json.RawMessage, parent string) ([]string, error)
+	walk = func(cs []map[string]json.RawMessage, parent string) ([]string, error) {
+		var ids []string
+		for i, s := range cs {
+			var id string
+			if err := json.Unmarshal(s["uniqueID"], &id); err != nil {
+				return nil, err
+			}
+			ids = append(ids, id)
+			c := &Cue{ID: id, props: map[string]json.RawMessage{}}
+			if o := was[id]; o != nil {
+				c.props = maps.Clone(o.props)
+			} else {
+				added = append(added, id)
+			}
+			c.ParentID, c.Index = parent, i
+			for _, k := range treeKeys {
+				if v, ok := s[k]; ok {
+					c.props[k] = v
+				}
+			}
+			d.cues[id] = c
+			var kids []map[string]json.RawMessage
+			if raw, ok := s["cues"]; ok {
+				if err := json.Unmarshal(raw, &kids); err != nil {
+					return nil, err
+				}
+			}
+			if c.children, err = walk(kids, id); err != nil {
+				return nil, err
+			}
+		}
+		return ids, nil
+	}
+	d.lists, err = walk(lists, "")
+	return added, err
+}
+
+// workers is how many cues are read at once.
+const workers = 8
+
+// readProps re-reads the properties of ids, skipping any that are gone. It
+// returns those QLab refused.
+func (m *Model) readProps(ctx context.Context, d *draft, ids []string) (refused []string, err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type result struct {
+		id  string
+		v   map[string]json.RawMessage
+		err error
+	}
+	jobs, results := make(chan *Cue, len(ids)), make(chan result, len(ids))
+	n := 0
+	for _, id := range slices.Compact(slices.Sorted(slices.Values(ids))) {
+		if c := d.cues[id]; c != nil {
+			jobs <- c
+			n++
+		}
+	}
+	close(jobs)
+	for range min(workers, n) {
+		go func() {
+			for c := range jobs {
+				v, err := m.readCue(ctx, c)
+				results <- result{c.ID, v, err}
+			}
+		}()
+	}
+	for range n {
+		r := <-results
+		switch {
+		case errors.Is(r.err, qlabmsg.ErrFailed):
+			refused = append(refused, r.id)
+		case r.err != nil:
+			return nil, r.err
+		default:
+			c := d.edit(r.id)
+			for _, k := range treeKeys {
+				if v, ok := c.props[k]; ok && r.v[k] == nil {
+					r.v[k] = v // only /cueLists has it
+				}
+			}
+			c.props = r.v
+		}
+	}
+	return refused, nil
+}
+
+func (m *Model) readCue(ctx context.Context, c *Cue) (map[string]json.RawMessage, error) {
+	keys := slices.Concat(m.opts.Keys, m.extra[c.ID])
+	if c.Type() == "Cue List" {
+		keys = append(keys, "playheadID")
+	}
+	b, err := json.Marshal(slices.Concat(treeKeys, keys))
+	if err != nil {
+		return nil, err
+	}
+	v := map[string]json.RawMessage{}
+	if err := m.read(ctx, &v, "/cue_id/"+c.ID+"/valuesForKeys", string(b)); err != nil {
+		return nil, err
+	}
+	if v == nil { // the reply was null
+		v = map[string]json.RawMessage{}
+	}
+	for _, k := range keys { // QLab leaves out what the cue doesn't have
+		if _, ok := v[k]; !ok {
+			v[k] = json.RawMessage("null")
+		}
+	}
+	return v, nil
+}

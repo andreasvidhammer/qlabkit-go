@@ -1,7 +1,7 @@
 # qlabkit-go
 
 An open-source Go library for **discovery, handshake and connection management** with QLab 5 over its **public** OSC API.
-Not a port of Figure 53's F53OSC or QLabKit.objc, although it covers a lot of similar ground. It doesn't include QLabKit's cue and workspace model, or encrypted connections.
+Not a port of Figure 53's F53OSC or QLabKit.objc, although it covers a lot of similar ground. It doesn't include encrypted connections.
 
 Not affiliated with or endorsed by Figure 53 LLC.
 
@@ -16,6 +16,7 @@ go get github.com/andreasvidhammer/qlabkit-go
 |-----------|--------------|
 | `qlab`    | Discovery, handshake and connection management |
 | `qlabmsg` | Reads QLab's JSON replies |
+| `model`   | Optional: a live copy of a workspace's cues in memory, and what changed in it |
 | `osc`     | Encodes and decodes OSC; knows nothing about QLab |
 
 You can use `qlab` and `qlabmsg` separately. What you send once connected,
@@ -62,6 +63,37 @@ s.Send("/cue/1/preWait", 0.5)           // plain Go numbers work
 m, err := s.Request(ctx, "/cue/1/name") // waits for QLab's reply
 r, err := qlabmsg.ParseReply(m)         // r.Status, r.WorkspaceID, r.Data
 ```
+
+**Follow a whole workspace**, with package `model`:
+
+```go
+m, err := model.Open(ctx, target, qlab.Options{Passcode: "1234"},
+	model.Options{Playback: 250 * time.Millisecond}) // leave out if you don't need what is playing
+defer m.Close()
+
+for u := range m.Updates(ctx, nil) { // the whole show first, then every change
+	next, _ := u.Snapshot.Playhead(listID)
+	for cue := range u.Snapshot.All() {
+		fmt.Println(cue.Number(), cue.DisplayName(), cue.PreWait(), cue.ID == next.ID)
+	}
+	for _, c := range u.Changes { ... } // which cues were added, deleted, moved or edited
+}
+err = m.Err() // the workspace was closed, or the connection is gone for good
+```
+
+Loops like that can run side by side, one per window, and any goroutine may also do this meanwhile:
+
+```go
+err = m.Do(ctx, "/go")                      // these return an error if QLab refuses
+err = m.Set(ctx, id, "preWait", 1.5)
+err = m.Load(ctx, []string{id}, "rate")     // any other property, kept up to date from now on
+cue, ok := m.Snapshot().Cue(id)             // the cue as of now
+rate, ok := model.Get[float64](cue, "rate")
+```
+
+`Snapshot` never changes once you have it, so any goroutine can read it. It can be saved as JSON and
+passed to the next `Open`. `model` needs TCP. See [`cmd/qlabremote`](cmd/qlabremote/main.go) for a
+complete remote in the terminal.
 
 **Good to know**
 

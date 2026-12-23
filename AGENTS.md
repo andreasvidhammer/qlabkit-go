@@ -6,15 +6,20 @@ This file provides guidance to coding agents working in this repository.
 
 `qlabkit-go` (module `github.com/andreasvidhammer/qlabkit-go`) is a reusable, open-source Go
 library for **discovery, handshake and connection management** with QLab 5 over its **public** OSC
-API. It is verified against live QLab 5.6.2 to 5.6.6. It is meant as a foundation for any Go app that talks to QLab, with discovered and typed-in addresses supported equally.
+API, with an optional **live model** of a workspace on top. It is verified against live QLab 5.6.2 to 5.6.6. It is meant as a foundation for any Go app that talks to QLab, with discovered and typed-in addresses supported equally.
 
-**Scope rule:** the library is not opinionated about OSC after the connection is made. It
-supports every connection flavour equally (TCP/UDP, discovered/manual, with or without a
+**Scope rule:** `qlab`, `qlabmsg` and `osc` are not opinionated about OSC after the connection is made. They
+support every connection flavour equally (TCP/UDP, discovered/manual, with or without a
 passcode, any workspace scope). App logic, such as subscribing to `/updates`, whitelists,
-routing, counters or UI, stays in the apps.
+routing, counters or UI, stays in the apps. `model` is the one exception: it subscribes to
+`/updates` and knows what a cue is, and only apps that import it get that. Nothing else may import
+`model`, and UI, databases, change logs and wrapped editing (creating, moving, deleting cues) stay
+out of it.
 
 **Ground rule:** everything here is built around the public OSC dictionary
 (https://qlab.app/docs/v5/scripting/osc-dictionary-v5) and what QLab openly advertises over mDNS.
+Undocumented messages may be used as a hint to read something again, never relied on. Figure 53's
+open-source QLabKit.objc may inform design, but no code is copied from it.
 
 [README.md](README.md) is a short, human-readable introduction with basic usage. Protocol findings
 and internals belong here, under [QLab protocol findings](#qlab-protocol-findings). Keep that
@@ -34,7 +39,14 @@ go run ./cmd/qlabscan                     # live: browse 3s, then /version + /wo
 go run ./cmd/qlabscan -watch              # live discovery list, prints on every change
 go run ./cmd/qlabscan -target udp://10.0.1.20               # manual address instead of Bonjour
 go run ./cmd/qlabscan -connect <workspace-id|front|all> -passcode <code> [-net udp]   # handshake + ping + /updates
+
+go run ./cmd/qlabremote [-control]        # live: a cue list in the terminal; -control lets it GO and stop
+go run ./cmd/qlabprobe                    # live, read-only: log updates while someone plays cues by hand
+go run ./cmd/qlabprobe -model             # live, read-only: log what model makes of them, then compare with a fresh read
 ```
+
+`qlabremote` and `qlabprobe` look for QLab on the network, or take `-target host:port`. The port
+matters: a workspace can have its own. `qlabprobe` prints no names, numbers, notes or paths.
 
 Run `qlabscan` against real QLab instances to check any change to discovery or the connection
 code. The unit tests encode observed behaviour, but only a live run can confirm it.
@@ -46,7 +58,7 @@ connection management) and `qlabmsg` (QLab payloads: the `/reply` JSON envelope,
 pretty-printing). **`qlab` and `qlabmsg` must not import each other**, so an app can use either
 alone. `qlab` exports no payload types: `Request` returns the raw `osc.Message`. The handshake
 keeps its own unexported copy of the reply envelope (`handshake.go`) rather than importing
-`qlabmsg`. `internal/mdns` is used only by `qlab`. `cmd/qlabscan` is a diagnostic CLI built on the
+`qlabmsg`. `model` uses all three and is imported by none of them. `internal/mdns` is used only by `qlab`. `cmd/qlabscan` is a diagnostic CLI built on the
 public API. The library must never import a GUI or app framework.
 
 ### `internal/mdns/`: a browser written for this project instead of a library dependency
@@ -129,6 +141,40 @@ Non-obvious rules the tests lock in:
   restart-after-failure bugs. Callbacks get the Session as an argument, because they can run
   before `Open` returns, and may call `Close`, so `Close` must never wait for them.
 
+### `model/`
+
+A live, read-only copy of one workspace over TCP. `Snapshot`s are immutable and swapped in whole;
+`Updates` is derive-and-diff again, comparing each loop's last snapshot with the newest.
+
+- **`model.go`:** `Open`, the methods apps call, and `onMessage`, which only puts work on a to-do
+  set (`work`). QLab's updates say where to look, not what changed.
+- **`sync.go`:** `run` is the one goroutine that takes the to-do set and reads (`batch`). It
+  publishes with `publish`, which edits a copy of the current snapshot under `mu`, because
+  `followPlayback` publishes too. Cues are shared between snapshots and copied before a change
+  (`draft.edit`). Never modify a published `Cue`.
+  - The tree is always read whole, with one `/cueLists`, so a moved cue is never in two places or
+    in none. For a touched group or list, its child IDs are compared first (`reshaped`).
+  - `Open` returns after the tree. The rest (`fill`) is read 32 cues at a time, and each batch also
+    takes whatever was asked for or updated meanwhile.
+  - A cue that QLab refuses in the middle of a batch is probably gone: the tree is read again, and
+    the rest of the batch still lands. Any other error puts the batch back and re-reads everything.
+  - A lost connection sets `down` until the next one has sent `/updates 1`. Subscribing before
+    reading is what makes sure nothing is missed.
+  - A property that was asked for but is missing from the reply is stored as `null`, so that it is
+    seen to appear and disappear later. `/cueLists`' own properties are kept instead.
+- **`playback.go`:** polls `/runningOrPausedCues`, since the dictionary promises no message when a
+  cue starts or stops. A cue update or playhead update triggers a poll at once. A `Playing` is
+  replaced only when it no longer predicts the clock within `playSlack`, so a progress bar costs no
+  updates.
+- **`diff.go`:** "moved" among siblings means not on the longest common subsequence, so moving one
+  cue doesn't report the ones it passed.
+- **`save.go`:** a snapshot as JSON. Bump `Format` if its shape changes.
+- **`handle.go`:** a cue ID plus a `Model`, no state.
+
+`fakeQLab` in `model/fake_test.go` is a second fake, with an editable workspace and the updates QLab
+sends for each edit. It is TCP only and doesn't cover the connection quirks. `TestFuzzConverges`
+makes random edits, half the time losing the connection too, and compares the result with a fresh read.
+
 ### macOS Local Network privacy
 
 Any macOS GUI app built on this library needs `NSLocalNetworkUsageDescription` and
@@ -194,6 +240,25 @@ All found by live measurement on 5.6.2, 5.6.3 and 5.6.6. The client depends on t
   `Request` to the same address holds a reply for up to 250 ms to see whether a second one follows,
   and if so takes that one. This makes a mix-up unlikely, not impossible: a reply later than that
   can still be taken for the next one's.
+
+### Workspace behaviours
+
+What `model` depends on. Measured on 5.6.2 for `qlab-mcp`, except where noted.
+
+- `/cueLists` returns the whole tree with each cue's type, number, name, list name, colours,
+  `flagged` and `armed`. 111 cues are 24 kB and took 4 ms on the same Mac (5.6.6).
+- `valuesForKeys` leaves out keys a cue doesn't have, so one list of keys works for every type. It
+  took 0.3 ms per cue on the same Mac (5.6.6), and it answers `colorName/live`.
+- An edit sends updates 50 to 100 ms later, often twice. A setter that changes nothing sends none, and
+  neither does an Audio cue's level. A moved cue gets no update; its old and new parents do.
+- Deleting a cue sends an update for every cue that targeted it. The children of a deleted group get
+  none.
+- `/update/workspace/{id}/cue_id/__root__` (undocumented) means the set of cue lists changed.
+- `/runningOrPausedCues` includes cues in their pre-wait. Such a cue has `isRunning` true,
+  `actionElapsed` 0 and `preWaitElapsed` below `preWait`. A paused cue has `isRunning` false.
+- Not measured yet: whether starting and stopping a cue sends an update, whether renaming a patch or
+  stage does, and what closing a workspace sends when QLab stays open. The dictionary documents
+  `/update/workspace/{id}/disconnect` for the last one.
 
 `fakeQLab` in `fake_test.go` reproduces these quirks over TCP and UDP. If real QLab turns out to behave
 differently, change the fake to match it and confirm with `qlabscan` against real QLab.
