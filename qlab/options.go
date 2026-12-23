@@ -16,7 +16,8 @@ type Scope struct {
 
 var (
 	// FrontWorkspace sends a bare /connect, which QLab applies to its front
-	// workspace. It is the zero Scope.
+	// workspace. It is the zero Scope. A Session stays with the workspace it
+	// got: it reconnects to that one, whichever is in front by then.
 	FrontWorkspace = Scope{}
 	// AllWorkspaces connects to every workspace /workspaces lists, with the
 	// same passcode. Every one must succeed.

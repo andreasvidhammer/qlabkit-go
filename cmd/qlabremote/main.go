@@ -90,7 +90,7 @@ func keys(ctx context.Context, m *model.Model, list model.Handle) {
 		case "":
 			err = list.Go(ctx)
 		case "s":
-			err = m.Do(ctx, "/stop")
+			_, err = m.Do(ctx, "/stop")
 		}
 		if err != nil {
 			log.Print(err)

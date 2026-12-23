@@ -15,9 +15,13 @@ type file struct {
 	Settings  map[string]json.RawMessage `json:"settings,omitempty"`
 }
 
+// savedCue looks like cueJSON, but is its own type: a change to what apps see
+// must not change the files they have saved.
 type savedCue struct {
-	Cue
-	Props map[string]json.RawMessage `json:"props"`
+	ID       string                     `json:"id"`
+	ParentID string                     `json:"parent,omitempty"`
+	Index    int                        `json:"index"`
+	Props    map[string]json.RawMessage `json:"props"`
 }
 
 // MarshalJSON saves the snapshot, without what was playing. It holds the show's
@@ -25,7 +29,7 @@ type savedCue struct {
 func (s *Snapshot) MarshalJSON() ([]byte, error) {
 	f := file{Format: 1, Workspace: s.workspace, Time: s.at, Settings: s.settings}
 	for c := range s.All() {
-		f.Cues = append(f.Cues, savedCue{c, c.props})
+		f.Cues = append(f.Cues, savedCue{c.ID, c.ParentID, c.Index, c.props})
 	}
 	return json.Marshal(f)
 }
@@ -41,8 +45,8 @@ func (s *Snapshot) UnmarshalJSON(b []byte) error {
 	}
 	*s = Snapshot{workspace: f.Workspace, at: f.Time, cues: map[string]*Cue{}, settings: f.Settings}
 	for _, sc := range f.Cues {
-		c := sc.Cue
-		if c.props = sc.Props; c.props == nil {
+		c := Cue{ID: sc.ID, ParentID: sc.ParentID, Index: sc.Index, props: sc.Props}
+		if c.props == nil {
 			c.props = map[string]json.RawMessage{}
 		}
 		s.cues[c.ID] = &c

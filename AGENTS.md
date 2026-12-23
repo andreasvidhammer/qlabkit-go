@@ -130,7 +130,8 @@ Non-obvious rules the tests lock in:
   same QLab share one `sender`, so the duplicate window and reply order span them.
 - **`handshake.go`:** `/connect`, `/workspaces`, `/version`, `/thump`, and the error values.
   `definite()` marks QLab's own answers, which are never retried, except `ErrNoWorkspace` while
-  reconnecting (`reestablish`): a restarted QLab answers before its workspace is open.
+  reconnecting (`reestablish`): a restarted QLab answers before its workspace is open. A
+  `FrontWorkspace` session reconnects to the workspace it first got (`Session.front`), by ID.
 - **`options.go`:** `Scope`, `Options` with their defaults, and `State`.
 - **`session.go`:** `Open` returns a connected `Session`. One goroutine (`run`) heartbeats,
   and on loss redials and repeats the handshake for up to `ReconnectFor`, then ends (`Attempts`
@@ -160,6 +161,9 @@ A live, read-only copy of one workspace over TCP. `Snapshot`s are immutable and 
     the rest of the batch still lands. Any other error puts the batch back and re-reads everything.
   - A lost connection sets `down` until the next one has sent `/updates 1`. Subscribing before
     reading is what makes sure nothing is missed.
+  - Playheads from updates are applied before a batch reads, since what is read then is newer. An
+    update from before a lost connection must not overwrite it.
+  - `readProps` waits for its workers even when one fails: they read `m.extra`, which belongs to `run`.
   - A property that was asked for but is missing from the reply is stored as `null`, so that it is
     seen to appear and disappear later. `/cueLists`' own properties are kept instead.
 - **`playback.go`:** polls `/runningOrPausedCues`, because QLab says nothing when a pre-wait ends. A
@@ -167,7 +171,8 @@ A live, read-only copy of one workspace over TCP. `Snapshot`s are immutable and 
   longer predicts the clock within `playSlack`, so a progress bar costs no updates.
 - **`diff.go`:** "moved" among siblings means not on the longest common subsequence, so moving one
   cue doesn't report the ones it passed.
-- **`save.go`:** a snapshot as JSON. Bump `Format` if its shape changes.
+- **`save.go`:** a snapshot as JSON. It looks like a `Cue`'s own JSON (`cueJSON`) but has its own
+  type, so that changing one leaves the other alone. Bump `Format` if its shape changes.
 - **`handle.go`:** a cue ID plus a `Model`, no state.
 
 `fakeQLab` in `model/fake_test.go` is a second fake, with an editable workspace and the updates QLab

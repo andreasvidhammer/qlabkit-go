@@ -6,6 +6,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/andreasvidhammer/qlabkit-go/qlab"
@@ -67,10 +68,6 @@ func (m *Model) run() {
 		if down || m.sess.State() != qlab.Connected {
 			m.offline()
 			m.putBack(w) // Connected wakes us again
-			continue
-		}
-		if g := m.sess.Grants(); len(g) > 0 && g[0].WorkspaceID != m.ws {
-			m.end(ErrWorkspaceChanged)
 			continue
 		}
 		retry, err := m.batch(ctx, w)
@@ -222,6 +219,12 @@ func (m *Model) batch(ctx context.Context, w work) (retry []string, err error) {
 			m.fill = m.wanted(d)
 			w.all = false
 		}
+		for l, h := range w.heads { // before reading, since what is read now is newer
+			if d.cues[l] != nil {
+				d.edit(l).props["playheadID"], _ = json.Marshal(h)
+			}
+		}
+		w.heads = nil // must not undo what is read, if there is a second round
 		m.fill = slices.DeleteFunc(m.fill, func(id string) bool { return slices.Contains(read, id) })
 		n := min(chunk, len(m.fill))
 		read = append(read, m.fill[:n]...)
@@ -235,11 +238,6 @@ func (m *Model) batch(ctx context.Context, w work) (retry []string, err error) {
 			break
 		}
 		tree, read = true, nil
-	}
-	for l, h := range w.heads {
-		if d.cues[l] != nil {
-			d.edit(l).props["playheadID"], _ = json.Marshal(h)
-		}
 	}
 	for id, c := range d.cues { // keep the old pointer if nothing differs
 		if o := old.cues[id]; o != nil && o != c && o.equal(c) {
@@ -403,6 +401,8 @@ const workers = 8
 // readProps re-reads the properties of ids, skipping any that are gone. It
 // returns those QLab refused.
 func (m *Model) readProps(ctx context.Context, d *draft, ids []string) (refused []string, err error) {
+	var running sync.WaitGroup
+	defer running.Wait() // they read m.extra, which the next batch may change
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type result struct {
@@ -420,12 +420,12 @@ func (m *Model) readProps(ctx context.Context, d *draft, ids []string) (refused 
 	}
 	close(jobs)
 	for range min(workers, n) {
-		go func() {
+		running.Go(func() {
 			for c := range jobs {
 				v, err := m.readCue(ctx, c)
 				results <- result{c.ID, v, err}
 			}
-		}()
+		})
 	}
 	for range n {
 		r := <-results

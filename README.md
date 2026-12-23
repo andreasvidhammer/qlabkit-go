@@ -84,7 +84,8 @@ err = m.Err() // the workspace was closed, or the connection is gone for good
 Loops like that can run side by side, one per window, and any goroutine may also do this meanwhile:
 
 ```go
-err = m.Do(ctx, "/go")                      // these return an error if QLab refuses
+_, err = m.Do(ctx, "/go")                   // these return an error if QLab refuses
+r, err := m.Do(ctx, "/new", "memo")         // the reply: r.Decode(&id) gives the new cue's ID
 err = m.Set(ctx, id, "preWait", 1.5)
 err = m.Load(ctx, []string{id}, "rate")     // any other property, kept up to date from now on
 cue, ok := m.Snapshot().Cue(id)             // the cue as of now
@@ -92,7 +93,8 @@ rate, ok := model.Get[float64](cue, "rate")
 ```
 
 `Snapshot` never changes once you have it, so any goroutine can read it. It can be saved as JSON and
-passed to the next `Open`. `model` needs TCP. See [`cmd/qlabremote`](cmd/qlabremote/main.go) for a
+passed to the next `Open`. A single `Cue` works as JSON too, such as for a web front end: its
+properties are under `props`, by QLab's own names. `model` needs TCP. See [`cmd/qlabremote`](cmd/qlabremote/main.go) for a
 complete remote in the terminal.
 
 **Good to know**
@@ -100,6 +102,8 @@ complete remote in the terminal.
 - If the connection is lost, the session reconnects by itself for up to
   2 minutes (`ReconnectFor`), enough for a QLab restart. If that fails, `Done()`
   closes and `Err()` says why. To try again, `Open` a new session.
+- `FrontWorkspace` picks the workspace once. Reconnecting goes back to the same
+  one, even if another is in front by then.
 - A wrong passcode is never retried.
 - Callbacks run one at a time, away from the network code. They may block, and
   may call `Request` or `Close`.

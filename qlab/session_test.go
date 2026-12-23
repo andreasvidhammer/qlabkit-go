@@ -272,6 +272,26 @@ func TestReconnectAfterDrop(t *testing.T) {
 	}
 }
 
+// The front workspace is chosen once: after a reconnect the app must not find
+// itself in another show.
+func TestReconnectKeepsFrontWorkspace(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	states := newStateLog()
+	s := open(t, "tcp", f.serveTCP(t), Options{Passcode: "1234", OnState: states.record})
+	states.await(t, Connected)
+	f.other.Store(true)
+	f.dropConns()
+	states.await(t, Connecting)
+	states.await(t, Connected)
+	if g := s.Grants(); len(g) != 1 || g[0].WorkspaceID != "WS1" {
+		t.Fatalf("reconnected to %v", g)
+	}
+	if g := open(t, "tcp", s.target.Addrs[0], Options{Passcode: "1234"}).Grants(); g[0].WorkspaceID != "WS2" {
+		t.Fatalf("a new session got %v, not the front workspace", g)
+	}
+}
+
 func TestHeartbeatLossEndsSession(t *testing.T) {
 	t.Parallel()
 	f := newFake()

@@ -12,10 +12,14 @@ import (
 )
 
 // Cue is one cue, cue list or cart, as it was when its Snapshot was taken.
+//
+// In JSON it is {"id", "parent", "index", "props"}. props holds every loaded
+// property by QLab's own key, such as "name" and "preWait", with QLab's own
+// value: seconds, not a time.Duration. null means the cue doesn't have it.
 type Cue struct {
-	ID       string `json:"id"`
-	ParentID string `json:"parent,omitempty"` // "" for lists and carts
-	Index    int    `json:"index"`            // position among its siblings
+	ID       string
+	ParentID string // "" for lists and carts
+	Index    int    // position among its siblings
 
 	// props holds everything else as QLab sent it, by QLab's own key.
 	props    map[string]json.RawMessage
@@ -78,6 +82,28 @@ func (f *flag) UnmarshalJSON(b []byte) error {
 	return json.Unmarshal(b, (*bool)(f))
 }
 
+// cueJSON is what an app sees of a Cue in JSON.
+type cueJSON struct {
+	ID       string                     `json:"id"`
+	ParentID string                     `json:"parent,omitempty"`
+	Index    int                        `json:"index"`
+	Props    map[string]json.RawMessage `json:"props"`
+}
+
+func (c Cue) MarshalJSON() ([]byte, error) {
+	return json.Marshal(cueJSON{c.ID, c.ParentID, c.Index, c.props})
+}
+
+// UnmarshalJSON reads what MarshalJSON wrote.
+func (c *Cue) UnmarshalJSON(b []byte) error {
+	var j cueJSON
+	if err := json.Unmarshal(b, &j); err != nil {
+		return err
+	}
+	*c = Cue{ID: j.ID, ParentID: j.ParentID, Index: j.Index, props: j.Props}
+	return nil
+}
+
 func (c *Cue) equal(o *Cue) bool {
 	return c.ParentID == o.ParentID && c.Index == o.Index && slices.Equal(c.children, o.children) &&
 		maps.EqualFunc(c.props, o.props, func(a, b json.RawMessage) bool { return bytes.Equal(a, b) })
@@ -93,6 +119,9 @@ const (
 )
 
 func (s Status) String() string { return [...]string{"offline", "loading", "live"}[s] }
+
+// MarshalText makes Status encode as its name in JSON.
+func (s Status) MarshalText() ([]byte, error) { return []byte(s.String()), nil }
 
 // Snapshot is the whole workspace at one moment. It never changes, so it may
 // be kept and read from any goroutine.

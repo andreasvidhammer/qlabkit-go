@@ -131,7 +131,7 @@ type Grant struct {
 
 // handshake connects to the workspaces in scope and returns what each granted.
 func (s *Session) handshake(ctx context.Context, c *client) ([]Grant, error) {
-	ids := []string{s.opts.Scope.id} // empty for the front workspace
+	ids := []string{cmp.Or(s.opts.Scope.id, s.front)} // empty for the front workspace
 	switch s.opts.Scope {
 	case NoWorkspace:
 		_, err := c.version(ctx) // UDP "dials" never fail, so prove something answers

@@ -543,7 +543,7 @@ func TestUnannouncedSettings(t *testing.T) {
 		t.Fatal(err, r.m.Snapshot().Status())
 	}
 	quietly("newer")
-	if err := r.m.Do(bg(t), patches); err != nil { // stands in for setting one
+	if _, err := r.m.Do(bg(t), patches); err != nil { // stands in for setting one
 		t.Fatal(err)
 	}
 	eventually(t, "newer", is("newer"))
@@ -627,10 +627,10 @@ func TestUpdatesLoop(t *testing.T) {
 
 func TestStatusAndDo(t *testing.T) {
 	r := setup(t, show(), model.Options{})
-	if err := r.m.Do(bg(t), "/stop"); err != nil {
+	if _, err := r.m.Do(bg(t), "/stop"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.m.Do(bg(t), "/nonsense"); !errors.Is(err, qlabmsg.ErrFailed) {
+	if _, err := r.m.Do(bg(t), "/nonsense"); !errors.Is(err, qlabmsg.ErrFailed) {
 		t.Fatal(err)
 	}
 	r.f.dropConns()
@@ -875,8 +875,10 @@ func TestOpenFails(t *testing.T) {
 	}
 }
 
-// With FrontWorkspace, another workspace may be in front after a reconnect.
-func TestFrontWorkspaceChanges(t *testing.T) {
+// By default the Model follows the front workspace, but must not end or change
+// shows because another one is in front after a reconnect.
+func TestWaitsForItsWorkspace(t *testing.T) {
+	t.Parallel()
 	f := show()
 	addr, err := f.serveOn()
 	if err != nil {
@@ -889,15 +891,108 @@ func TestFrontWorkspaceChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
+	ours := f.ws
 	f.edit(func(f *fakeQLab) []string { f.ws = "OTHER"; return nil })
 	f.dropConns()
-	select {
-	case <-m.Done():
-	case <-time.After(5 * time.Second):
-		t.Fatal("still open")
+	time.Sleep(1500 * time.Millisecond) // longer than the first retry
+	if m.Err() != nil || m.Snapshot().Status() != model.Offline || m.Snapshot().WorkspaceID() != ours {
+		t.Fatal(m.Err(), m.Snapshot().Status(), m.Snapshot().WorkspaceID())
 	}
-	if !errors.Is(m.Err(), model.ErrWorkspaceChanged) || m.Snapshot().Len() != 6 {
-		t.Fatal(m.Err(), m.Snapshot().Len())
+	f.edit(func(f *fakeQLab) []string { f.ws = ours; return nil })
+	eventually(t, "live", func() bool { return m.Snapshot().Status() == model.Live })
+}
+
+// The playhead moves, the connection drops before that update is handled, and
+// it moves again before the reconnect.
+func TestPlayheadAfterReconnect(t *testing.T) {
+	t.Parallel()
+	r := setup(t, show(), model.Options{Debounce: 500 * time.Millisecond})
+	r.f.edit(func(f *fakeQLab) []string { return f.setPlayhead(f.lookup("L"), "G1") })
+	time.Sleep(50 * time.Millisecond)
+	r.f.dropConns()
+	r.f.edit(func(f *fakeQLab) []string { return f.setPlayhead(f.lookup("L"), "M") })
+	eventually(t, "offline", func() bool { return r.m.Snapshot().Status() == model.Offline })
+	eventually(t, "live", func() bool { return r.m.Snapshot().Status() == model.Live })
+	if c, _ := r.m.Snapshot().Playhead("L"); c.ID != "M" {
+		t.Errorf("the playhead is at %q, not M", c.ID)
+	}
+}
+
+// When a read fails, the others of its batch must be over before the next one
+// starts. Only the race detector sees this reliably.
+func TestLoadWhileDisconnecting(t *testing.T) {
+	t.Parallel()
+	f := show()
+	var ids []string
+	for i := range 400 {
+		ids = append(ids, fmt.Sprintf("X%03d", i))
+		add(f, "L", ids[i], "Memo", "")
+	}
+	r := setup(t, f, model.Options{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for g := range 2 {
+		wg.Go(func() {
+			for i := 0; ctx.Err() == nil; i = (i + 10) % 360 {
+				one, done := context.WithTimeout(ctx, 50*time.Millisecond)
+				r.m.Load(one, ids[i:i+40], "rate", fmt.Sprint("k", g))
+				done()
+			}
+		})
+	}
+	for ctx.Err() == nil {
+		time.Sleep(137 * time.Millisecond)
+		if r.m.Session().State() == qlab.Connected {
+			f.dropConns()
+		}
+	}
+	wg.Wait()
+}
+
+func TestDoReply(t *testing.T) {
+	r := setup(t, show(), model.Options{})
+	reply, err := r.m.Do(bg(t), "/new", "memo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	if err := reply.Decode(&id); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.m.Refresh(bg(t), id); err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := r.m.Snapshot().Cue(id); !ok || c.Type() != "Memo" {
+		t.Fatalf("%q isn't in the snapshot: %+v", id, c)
+	}
+}
+
+func TestCueJSON(t *testing.T) {
+	r := setup(t, show(), model.Options{})
+	c, _ := r.m.Snapshot().Cue("A")
+	b, err := json.Marshal(map[string]any{"cue": c, "ptr": &c, "status": model.Live, "state": model.Paused})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Cue, Ptr struct {
+			ID, Parent string
+			Props      map[string]any
+		}
+		Status, State string
+	}
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Cue.ID != "A" || got.Cue.Parent != "G1" || got.Cue.Props["type"] != "Audio" || got.Ptr.Props["type"] != "Audio" ||
+		got.Status != "live" || got.State != "paused" {
+		t.Errorf("%s", b)
+	}
+	b, _ = json.Marshal(c)
+	var back model.Cue
+	if err := json.Unmarshal(b, &back); err != nil || back.Name() != c.Name() || back.ParentID != c.ParentID || back.PreWait() != c.PreWait() {
+		t.Errorf("%v: %s came back as %+v", err, b, back)
 	}
 }
 

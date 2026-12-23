@@ -27,6 +27,8 @@ type Session struct {
 	log       *slog.Logger
 	callbacks dispatcher
 
+	front string // the workspace FrontWorkspace turned out to be, once connected
+
 	client atomic.Pointer[client] // nil while reconnecting
 	state  atomic.Int32
 
@@ -183,6 +185,9 @@ func (s *Session) attempt(ctx context.Context, addr string) (*client, error) {
 	if c.grants, err = s.handshake(ctx, c); err != nil {
 		c.close()
 		return nil, err
+	}
+	if s.opts.Scope == FrontWorkspace {
+		s.front = c.grants[0].WorkspaceID
 	}
 	return c, nil
 }

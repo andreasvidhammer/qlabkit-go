@@ -30,6 +30,9 @@ func (s PlayState) String() string {
 	return "unknown"
 }
 
+// MarshalText makes PlayState encode as its name in JSON.
+func (s PlayState) MarshalText() ([]byte, error) { return []byte(s.String()), nil }
+
 // Playing is one cue that is running, paused or in its pre-wait. It is a
 // reading taken at At. The snapshot gets a new one only when QLab's clock and
 // ours no longer agree, so a UI draws a moving progress bar with ElapsedAt.

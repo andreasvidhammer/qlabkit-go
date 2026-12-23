@@ -29,11 +29,9 @@ var DefaultKeys = []string{"notes", "preWait", "postWait", "duration", "continue
 // treeKeys come with /cueLists, so every cue always has them.
 var treeKeys = []string{"type", "number", "name", "listName", "colorName", "colorName/live", "flagged", "armed"}
 
-// Why a Model can end, besides the reasons a qlab.Session has.
-var (
-	ErrWorkspaceClosed  = errors.New("model: the workspace was closed in QLab")
-	ErrWorkspaceChanged = errors.New("model: reconnected to a different workspace")
-)
+// ErrWorkspaceClosed is why a Model can end, besides the reasons a
+// qlab.Session has.
+var ErrWorkspaceClosed = errors.New("model: the workspace was closed in QLab")
 
 // Options configures Open. The zero value is fine.
 type Options struct {
@@ -178,8 +176,8 @@ func (m *Model) Close() error { return m.sess.Close() }
 // Done is closed when the Model has ended.
 func (m *Model) Done() <-chan struct{} { return m.sess.Done() }
 
-// Err is nil while the Model lives, then why it ended: ErrWorkspaceClosed,
-// ErrWorkspaceChanged, or what qlab.Session.Err says.
+// Err is nil while the Model lives, then why it ended: ErrWorkspaceClosed, or
+// what qlab.Session.Err says.
 func (m *Model) Err() error {
 	err := m.sess.Err()
 	if why := m.why.Load(); why != nil && errors.Is(err, qlab.ErrClosed) {
@@ -232,26 +230,35 @@ func (m *Model) Load(ctx context.Context, ids []string, keys ...string) error {
 // shows it. If QLab refuses, the error is qlabmsg.ErrFailed, or
 // qlabmsg.ErrDenied without edit access.
 func (m *Model) Set(ctx context.Context, id, key string, args ...any) error {
-	if err := m.Do(ctx, "/cue_id/"+id+"/"+key, args...); err != nil {
+	if _, err := m.Do(ctx, "/cue_id/"+id+"/"+key, args...); err != nil {
 		return err
 	}
 	return m.Refresh(ctx, id)
 }
 
 // Do sends a message to the workspace, such as "/go" or "/stop", and returns
-// QLab's refusal, if any, like Set. path is what follows /workspace/{id}. The
-// result shows up in the snapshot soon after.
+// QLab's reply. The error includes a refusal, like Set's. path is what follows
+// /workspace/{id}. The result shows up in the snapshot soon after.
+//
+// Some replies carry data. "/new" answers with the new cue's ID, which Refresh
+// then brings into the snapshot:
+//
+//	r, err := m.Do(ctx, "/new", "memo")
+//	...
+//	var id string
+//	err = r.Decode(&id)
+//	err = m.Refresh(ctx, id)
 //
 // Every call counts: two equal ones in a row are spaced out, so that QLab
 // doesn't take the second for a duplicate. To have it ignore a double press
 // of GO instead, use Session.Send.
-func (m *Model) Do(ctx context.Context, path string, args ...any) error {
-	_, err := m.ask(ctx, path, args...)
+func (m *Model) Do(ctx context.Context, path string, args ...any) (qlabmsg.Reply, error) {
+	r, err := m.ask(ctx, path, args...)
 	poke(m.poll)
 	if strings.HasPrefix(path, "/settings/") { // QLab doesn't announce all of these
 		m.add(func(w *work) { w.settings = true })
 	}
-	return err
+	return r, err
 }
 
 // Updates yields what changed from since to now, then every change until ctx
