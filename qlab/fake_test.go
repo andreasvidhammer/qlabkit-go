@@ -20,7 +20,14 @@ import (
 type fakeQLab struct {
 	grants   map[string]string // passcode -> connect reply data
 	mute     atomic.Bool       // stop answering anything
+	closed   atomic.Bool       // no workspace is open
 	connects atomic.Int32
+	accepts  atomic.Int32 // TCP connections ever
+	open     atomic.Int32 // TCP connections now
+
+	// intercept, if set, sees every message first (also ones QLab ignores as
+	// duplicates) and may return true to swallow it, or sleep to answer late.
+	intercept func(osc.Message) bool
 
 	mu    sync.Mutex
 	conns []net.Conn
@@ -36,27 +43,36 @@ func newFake() *fakeQLab {
 // serveTCP listens on loopback and returns the address.
 func (f *fakeQLab) serveTCP(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	return f.listenOn(t, "127.0.0.1:0").Addr().String()
+}
+
+// listenOn serves f on addr, which may be one it was served on before.
+func (f *fakeQLab) listenOn(t *testing.T, addr string) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close(); f.dropConns() })
 	go func() {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
+			f.accepts.Add(1)
+			f.open.Add(1)
 			f.mu.Lock()
 			f.conns = append(f.conns, conn)
 			f.mu.Unlock()
 			go f.serveConn(conn)
 		}
 	}()
-	return ln.Addr().String()
+	t.Cleanup(func() { ln.Close(); f.dropConns() })
+	return ln
 }
 
 func (f *fakeQLab) serveConn(conn net.Conn) {
+	defer f.open.Add(-1)
 	defer conn.Close()
 	var slip osc.SlipDecoder
 	var d dedupe
@@ -121,14 +137,17 @@ func (d *dedupe) drop(pkt []byte) bool {
 }
 
 func (f *fakeQLab) answer(d *dedupe, pkt []byte) []byte {
-	if f.mute.Load() || d.drop(pkt) {
-		return nil
-	}
 	ms, err := osc.Decode(pkt)
 	if err != nil || len(ms) == 0 {
 		return nil
 	}
 	m := ms[0]
+	if f.intercept != nil && f.intercept(m) {
+		return nil
+	}
+	if f.mute.Load() || d.drop(pkt) {
+		return nil
+	}
 	body := map[string]any{"address": m.Address, "status": "ok"}
 	switch addr := m.Address; {
 	case addr == "/version":
@@ -147,6 +166,8 @@ func (f *fakeQLab) answer(d *dedupe, pkt []byte) []byte {
 		default:
 			body["data"] = "error"
 		}
+	case addr == "/echo": // not QLab's: tells which request a reply answers
+		body["data"] = m.Args
 	case strings.HasPrefix(addr, "/workspace/") && strings.HasSuffix(addr, "/thump"):
 		body["data"] = "thump"
 	default:
@@ -160,7 +181,11 @@ func (f *fakeQLab) answer(d *dedupe, pkt []byte) []byte {
 func (f *fakeQLab) connect(m osc.Message, id string, body map[string]any) {
 	f.connects.Add(1)
 	body["workspace_id"] = id
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	switch {
+	case f.closed.Load():
+		body["data"] = "error"
 	case len(m.Args) == 0:
 		body["data"] = "ok:" // protected: nothing granted without a passcode
 	case f.grants[m.Args[0].(string)] != "":

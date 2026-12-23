@@ -1,9 +1,11 @@
 package qlab
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"syscall"
 
@@ -27,7 +29,7 @@ type udpMux struct {
 
 	mu      sync.Mutex
 	clients map[*client]bool
-	senders map[string]*sender // dest -> shared duplicate-window state
+	senders map[string]*sender // dest -> shared duplicate window and pending requests
 }
 
 var muxes = struct {
@@ -56,11 +58,19 @@ func joinUDP(port int, c *client) (*udpMux, error) {
 	defer m.mu.Unlock()
 	m.clients[c] = true
 	// Clients aimed at the same QLab share one sender: QLab sees one source
-	// either way, so its duplicate window spans them all.
+	// either way, so its duplicate window spans them all, and so does the
+	// order of its replies.
 	dest := c.dest.String()
 	if m.senders[dest] == nil {
-		m.senders[dest] = newSender(func(pkt []byte) error {
-			_, err := m.conn.WriteToUDP(pkt, c.dest)
+		to := c.dest
+		var wmu sync.Mutex // keeps requests queued in the order they are sent
+		m.senders[dest] = newSender(func(_ context.Context, pkt []byte, starting func()) error {
+			wmu.Lock()
+			defer wmu.Unlock()
+			if starting != nil {
+				starting()
+			}
+			_, err := m.conn.WriteToUDP(pkt, to) // UDP writes don't wait for the peer
 			return err
 		})
 	}
@@ -98,24 +108,20 @@ func (m *udpMux) read() {
 		for _, c := range targets {
 			c.traceIn(buf[:n], msgs, err)
 		}
+		var outs []*sender
+		for _, c := range targets {
+			if !slices.Contains(outs, c.out) {
+				outs = append(outs, c.out)
+			}
+		}
 		for _, msg := range msgs {
-			if !claimed(targets, msg) {
+			for _, u := range deliver(outs, msg) {
 				for _, c := range targets {
-					c.dispatch(msg)
+					c.dispatch(u)
 				}
 			}
 		}
 	}
-}
-
-// claimed offers a reply to each client's pending requests in turn.
-func claimed(cs []*client, m osc.Message) bool {
-	for _, c := range cs {
-		if c.deliverReply(m) {
-			return true
-		}
-	}
-	return false
 }
 
 func (m *udpMux) clientsFrom(ip net.IP) []*client {

@@ -1,8 +1,9 @@
 # qlabkit-go
 
-Open-source Go library for **discovery, handshake and connection management** with QLab 5 over its **public** OSC API.
+An open-soruce Go library, for **discovery, handshake and connection management** with QLab 5 over its **public** OSC API.
+Not a port of Figure 53's F53OSC or QLabKit.objc, although it covers a lot of similar ground. It doesn't include QLabKit's cue and workspace model, or encrypted connections.
 
-Not a port of Figure53's own 'F53OSC' and 'QLabKit.objc' libraries, but does much of the same job.
+Not affiliated with or endorsed by Figure 53 LLC.
 
 Find QLab 5 on the local network via Bonjour (mDNS/DNS-SD) or by typed-in
 address, run QLab's connect handshake, and keep the connection alive, over
@@ -33,7 +34,8 @@ go qlab.Browse(ctx, func(servers []qlab.Server) { ... })
 t := server.Target("tcp")                       // or "udp"
 
 // Or each server with the workspaces it has open, which Bonjour doesn't
-// advertise: listed over OSC when a server appears, then every Poll (5 s).
+// advertise: listed over OSC when a server appears, then every Poll (5 s),
+// on one connection per server.
 go qlab.BrowseWorkspaces(ctx, qlab.BrowseOptions{}, func(ls []qlab.Listing) {
 	// ls[i].Server, ls[i].Workspaces (each with its QLab version), ls[i].Err
 })
@@ -46,13 +48,14 @@ s, err := qlab.Open(ctx, t, qlab.Options{
 	Scope:     qlab.FrontWorkspace,             // or WorkspaceID(id), AllWorkspaces, NoWorkspace
 	Passcode:  "1234",                          // optional
 	Require:   qlab.Access{Control: true},      // optional
-	OnState:   func(st qlab.State, cause error) { ... },
-	OnMessage: func(m osc.Message) { ... },     // everything not claimed by a Request
+	OnState:   func(s *qlab.Session, st qlab.State, cause error) { ... },
+	OnMessage: func(s *qlab.Session, m osc.Message) { ... }, // everything not claimed by a Request
 	Trace:     func(p qlab.Packet) { ... },     // every packet, both directions
 })
 defer s.Close()
 
 s.Send("/go")                                   // fire and forget
+s.Send("/cue/1/preWait", 0.5)                   // plain Go numbers work
 s.SendRaw(pkt)                                  // relay pre-encoded OSC
 m, err := s.Request(ctx, "/cue/1/name")         // raw osc.Message reply
 
@@ -62,12 +65,35 @@ err = r.Err()                                   // nil, ErrDenied or ErrFailed
 ```
 
 A `Session` heartbeats every 20 s (`/workspace/{id}/thump`, or `/version`
-with `NoWorkspace`). When a heartbeat fails or the connection drops, it
-redials and repeats the handshake up to `Attempts` times (default 3).
-QLab's own rejections, such as a bad passcode, are never retried. If that
-fails, the session ends: `Done()` closes and `Err()` says why. A session
-runs only once, so to try again you `Open` a new one. Anything the app set
-up after connecting it redoes on each `OnState(Connected, nil)`.
+with `NoWorkspace`). Over UDP it takes three unanswered heartbeats in a row to
+call the connection lost, so one dropped packet doesn't matter. After a loss it
+redials and repeats the handshake for up to `ReconnectFor` (default 2 minutes,
+enough for a QLab restart). QLab's own rejections, such as a bad passcode, are
+never retried. The one exception is a missing workspace while reconnecting,
+since a restarted QLab may not have reopened it yet. If reconnecting fails, the
+session ends: `Done()` closes and `Err()` says why. A session runs only once,
+so to try again you `Open` a new one. `Attempts` (default 3) applies to `Open`.
+
+**Callbacks** run one at a time, in order, on a goroutine of their own per
+session. They may block and may call any `Session` method, including `Request`
+and `Close`. They are passed the session because the first `Connected` can
+arrive before `Open` has returned. Set up anything the app needs after
+connecting there, and it is redone after every reconnect:
+
+```go
+OnState: func(s *qlab.Session, st qlab.State, cause error) {
+	if st == qlab.Connected {
+		s.Send("/updates", true)
+	}
+},
+```
+
+`Close` doesn't wait for callbacks. `Disconnected` is always the last one.
+
+**OSC arguments:** `int` and `int32` are sent as `i`, `float64` and `float32`
+as `f`, and `string`, `[]byte`, `bool`, `nil`, `int64` (`h`), `osc.TimeTag` and
+`osc.Impulse` as their own types. A received message with an argument type
+this package doesn't know is discarded, as the OSC spec asks, and logged.
 
 ```bash
 go run ./cmd/qlabscan                                    # browse 3s, query each
@@ -85,12 +111,15 @@ go test -race ./...
 | `_qlab._udp`        | 53000 | OSC over UDP |
 | `_qlab_state._tcp`  | 54000 | Not in the public OSC dictionary; deliberately ignored |
 
-- **One instance per running QLab app, not per workspace.** The instance name
+- **One instance per OSC port, not per workspace.** Usually that is one per
+  running QLab app. But a workspace set to its own port makes the app advertise
+  a second instance, with the same `uid`, and `/workspaces` lists that workspace
+  only on that port (seen on 5.6.6). The instance name
   is the Mac's computer name (macOS may suffix it, e.g. `(2)`). Workspaces are
   listed with `/workspaces` over OSC, which needs no passcode.
 - **TXT records** (identical on all three types):
   - `uid=AB12C-DEF-GH345`: opaque per-installation ID, stable across renames.
-    `Server.Key()` uses it.
+    `Server.Key()` combines it with the port.
   - `version=` followed by **8 raw bytes**, a little-endian integer equal to
     QLab's `CFBundleVersion` (`E2 15 00 00 00 00 00 00` = 5602 for 5.6.2). It's
     binary, so DNS tools show it as `\DDD` escapes. Use `/version` for the
@@ -128,6 +157,12 @@ These were measured against live instances. Each is handled in package `qlab`.
    `Close` withdraws it and sends `/disconnect`.
 6. **QLab accepts several clients at once** (5.6.3: three TCP connections, and
    three UDP sessions sharing 53001, each with its own heartbeat).
+7. **Replies carry no ID**, only the address they answer, so they are matched
+   to requests in the order sent. When a `Request` has timed out, its reply may
+   still come. For 5 s after that, the next `Request` to the same address
+   holds a reply for up to 250 ms to see whether a second one follows, and if
+   so takes that one. This makes a mix-up unlikely, not impossible: a reply
+   later than that can still be taken for the next one's.
 
 ## mDNS browser notes
 
@@ -138,6 +173,10 @@ These were measured against live instances. Each is handled in package `qlab`.
   misses 3 refreshes is dropped, so a crashed or unplugged Mac disappears in
   about 90 s instead of after its 75-minute PTR TTL. Goodbye packets (TTL 0)
   remove it immediately.
+- Network interfaces are listed again every 2 s. A new one, or one with a new
+  address, is queried at once, and addresses learnt on one that is gone are
+  dropped. Starting without a network is not an error. A socket that fails
+  is replaced.
 - IPv4 transport only; AAAA records are still collected.
 - **macOS Local Network privacy:** a GUI app needs `NSLocalNetworkUsageDescription`
   and `NSBonjourServices` in its Info.plist. The first launch triggers the

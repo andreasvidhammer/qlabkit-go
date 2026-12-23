@@ -56,7 +56,13 @@ func (s Scope) String() string {
 }
 
 // Options configures Open. The zero value connects to the front workspace
-// without a passcode, with a 20s heartbeat and 3 attempts per (re)connect.
+// without a passcode, with a 20s heartbeat, 3 attempts to open, and 2 minutes
+// of reconnecting after a loss.
+//
+// The callbacks run one at a time, in order, on a goroutine of their own. They
+// may block and may call any Session method, Request and Close included; the
+// only cost is that later callbacks of the same Session wait. They are passed
+// the Session because the first ones can run before Open has returned it.
 type Options struct {
 	Scope    Scope
 	Passcode string // empty: send /connect without one
@@ -64,22 +70,27 @@ type Options struct {
 	// connected workspace grants these permissions. Zero requires nothing.
 	Require Access
 
-	Timeout   time.Duration // per attempt: dial plus handshake (default 4s)
-	Attempts  int           // per (re)connect; QLab's own rejections are never retried (default 3)
+	Timeout   time.Duration // per attempt: dial plus handshake; also bounds a heartbeat and a TCP write (default 4s)
+	Attempts  int           // for Open; QLab's own rejections are never retried (default 3)
 	Heartbeat time.Duration // liveness check interval (default 20s; negative disables)
+	// ReconnectFor is how long to keep trying after a connection is lost
+	// (default 2m, enough for a QLab restart; negative ends the session on the
+	// first loss). QLab's own rejections end it early, except
+	// ErrNoWorkspace: a restarted QLab may not have reopened it yet.
+	ReconnectFor time.Duration
 
 	UDPReplyPort int // where QLab sends UDP replies (default 53001)
 
 	// OnState reports every state change, with the cause when the connection
-	// was lost or failed. Called synchronously; it must not block for long
-	// or call Close.
-	OnState func(State, error)
+	// was lost or failed. Disconnected is always the last callback; it may run
+	// after Close has returned.
+	OnState func(*Session, State, error)
 	// OnMessage receives every incoming message that is not the reply to a
-	// pending Request: updates, and replies to messages sent with Send. It
-	// runs on the read goroutine, so it must not block.
-	OnMessage func(osc.Message)
+	// pending Request: updates, replies to messages sent with Send, and replies
+	// that came after their Request gave up. Messages queue up in memory while
+	// it is busy.
+	OnMessage func(*Session, osc.Message)
 	// Trace sees every packet in both directions, Request replies included.
-	// Same rules as OnMessage.
 	Trace func(Packet)
 
 	Logger *slog.Logger
@@ -94,6 +105,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.Heartbeat == 0 {
 		o.Heartbeat = 20 * time.Second
+	}
+	if o.ReconnectFor == 0 {
+		o.ReconnectFor = 2 * time.Minute
 	}
 	if o.UDPReplyPort == 0 {
 		o.UDPReplyPort = DefaultUDPReplyPort
@@ -129,7 +143,7 @@ func (s State) MarshalText() ([]byte, error) { return []byte(s.String()), nil }
 
 // Session is a managed connection to one QLab application: it dials, runs
 // the handshake, checks liveness, and on loss redials and repeats the
-// handshake up to Options.Attempts times. A Session runs once. When it ends,
+// handshake for up to Options.ReconnectFor. A Session runs once. When it ends,
 // on its own or by Close, Done closes and Err says why; to try again, Open a
 // new one.
 //
@@ -143,8 +157,11 @@ type Session struct {
 	link  atomic.Pointer[link] // nil while reconnecting
 	state atomic.Int32
 
+	callbacks dispatcher
+
+	ctx     context.Context // ends when Close is called
 	cancel  context.CancelFunc
-	runDone chan struct{}
+	runDone chan struct{} // closed once nothing but Close touches the link
 
 	done    chan struct{}
 	err     error
@@ -172,18 +189,26 @@ func Open(ctx context.Context, t Target, o Options) (*Session, error) {
 		runDone: make(chan struct{}),
 		done:    make(chan struct{}),
 	}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	// A callback has the Session already, so it can Close it while it opens.
+	octx, stop := context.WithCancel(ctx)
+	defer stop()
+	defer context.AfterFunc(s.ctx, stop)()
+
 	s.setState(Connecting, nil)
-	l, err := s.establish(ctx)
+	l, err := s.establish(octx)
 	if err != nil {
-		s.setState(Disconnected, err)
+		if s.ctx.Err() != nil {
+			err = ErrClosed
+		}
+		s.cancel()
+		s.end(err)
+		close(s.runDone)
 		return nil, err
 	}
 	s.link.Store(l)
 	s.setState(Connected, nil)
-
-	runCtx, cancel := context.WithCancel(context.Background())
-	s.cancel = cancel
-	go s.run(runCtx)
+	go s.run(s.ctx)
 	return s, nil
 }
 
@@ -203,45 +228,107 @@ func validate(t Target, o Options) error {
 	return nil
 }
 
-// retryDelay separates rounds of attempts, so a refused TCP connection does
-// not burn through every attempt at once.
-const retryDelay = time.Second
+const (
+	// retryDelay separates rounds of attempts, so a refused TCP connection does
+	// not burn through every attempt at once. Reconnecting doubles it each
+	// round, up to maxRetryDelay.
+	retryDelay    = time.Second
+	maxRetryDelay = 5 * time.Second
 
-// establish dials and handshakes, trying each address in turn, for up to
-// Attempts rounds. QLab's own rejections end it at once.
+	// heartbeatTries is how many unanswered checks in a row mean a UDP
+	// connection is lost: one lost packet must not. TCP resends by itself.
+	heartbeatTries = 3
+
+	// goodbyeTimeout bounds Close when the peer has stopped reading.
+	goodbyeTimeout = 500 * time.Millisecond
+)
+
+// establish opens the first link, in up to Attempts rounds. QLab's own
+// rejections end it at once.
 func (s *Session) establish(ctx context.Context) (*link, error) {
-	var errs []error
-	for attempt := 1; attempt <= s.opts.Attempts; attempt++ {
-		if attempt > 1 {
-			select {
-			case <-time.After(retryDelay):
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
+	for attempt := 1; ; attempt++ {
+		l, err := s.round(ctx)
+		switch {
+		case err == nil:
+			return l, nil
+		case ctx.Err() != nil:
+			return nil, ctx.Err()
+		case definite(err) || attempt >= s.opts.Attempts:
+			return nil, err
 		}
-		for _, addr := range s.target.Addrs {
-			actx, cancel := context.WithTimeout(ctx, s.opts.Timeout)
-			l, err := s.attempt(actx, addr)
-			cancel()
-			if err == nil {
-				return l, nil
-			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			s.log.Warn("connect attempt failed", "addr", addr, "attempt", attempt, "error", err)
-			if definite(err) {
+		if !sleep(ctx, retryDelay) {
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// reestablish replaces a lost link, trying for up to ReconnectFor.
+func (s *Session) reestablish(ctx context.Context, cause error) (*link, error) {
+	if s.opts.ReconnectFor < 0 {
+		return nil, cause
+	}
+	wctx, cancel := context.WithTimeout(ctx, s.opts.ReconnectFor)
+	defer cancel()
+	last := cause
+	for delay := retryDelay; ; delay = min(2*delay, maxRetryDelay) {
+		l, err := s.round(wctx)
+		if err == nil {
+			return l, nil
+		}
+		if wctx.Err() == nil { // else it was cut short, and says less than the last one
+			if !reconnectable(err) {
 				return nil, err
 			}
-			errs = append(errs, fmt.Errorf("%s: %w", addr, err))
+			last = err
 		}
+		if !sleep(wctx, delay) {
+			return nil, fmt.Errorf("qlab: gave up reconnecting after %s: %w", s.opts.ReconnectFor, last)
+		}
+	}
+}
+
+// sleep waits for d, or reports false when ctx ends first.
+func sleep(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-time.After(d):
+		return ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// round dials and handshakes once with each address in turn, until one
+// works or QLab itself rejects it.
+func (s *Session) round(ctx context.Context) (*link, error) {
+	var errs []error
+	for _, addr := range s.target.Addrs {
+		actx, cancel := context.WithTimeout(ctx, s.opts.Timeout)
+		l, err := s.attempt(actx, addr)
+		cancel()
+		if err == nil {
+			return l, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		s.log.Warn("connect attempt failed", "addr", addr, "error", err)
+		if definite(err) {
+			return nil, err
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", addr, err))
 	}
 	return nil, errors.Join(errs...)
 }
 
 func (s *Session) attempt(ctx context.Context, addr string) (*link, error) {
-	h := hooks{onMessage: s.opts.OnMessage, trace: s.opts.Trace}
-	c, err := dial(ctx, s.target.Network, addr, s.opts.UDPReplyPort, h)
+	h := hooks{log: s.log}
+	if f := s.opts.OnMessage; f != nil {
+		h.onMessage = func(m osc.Message) { s.callbacks.post(func() { f(s, m) }) }
+	}
+	if f := s.opts.Trace; f != nil {
+		h.trace = func(p Packet) { s.callbacks.post(func() { f(p) }) }
+	}
+	c, err := dial(ctx, s.target.Network, addr, s.opts.UDPReplyPort, s.opts.Timeout, h)
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +380,7 @@ func (s *Session) handshake(ctx context.Context, c *client) ([]Grant, error) {
 	}
 	if !c.tcp {
 		// Opt out of QLab's 61s UDP idle disconnect; only accepted once connected.
-		if err := c.send("/udpKeepAlive", true); err != nil {
+		if err := c.send(ctx, "/udpKeepAlive", true); err != nil {
 			return nil, err
 		}
 	}
@@ -319,9 +406,7 @@ func (s *Session) run(ctx context.Context) {
 		case <-l.c.done:
 			cause = l.c.err
 		case <-tick:
-			pctx, cancel := context.WithTimeout(ctx, s.opts.Timeout)
-			_, err := s.ping(pctx, l)
-			cancel()
+			err := s.heartbeat(ctx, l)
 			if err == nil || ctx.Err() != nil {
 				continue
 			}
@@ -332,7 +417,7 @@ func (s *Session) run(ctx context.Context) {
 		s.link.Store(nil)
 		l.c.close()
 		s.setState(Connecting, cause)
-		nl, err := s.establish(ctx)
+		nl, err := s.reestablish(ctx, cause)
 		if ctx.Err() != nil {
 			if nl != nil {
 				nl.c.close()
@@ -349,20 +434,56 @@ func (s *Session) run(ctx context.Context) {
 	}
 }
 
-// ping thumps every connected workspace, or asks for /version when there is
-// none, and returns the round-trip time.
-func (s *Session) ping(ctx context.Context, l *link) (time.Duration, error) {
-	start := time.Now()
+// checks are the requests that together prove l alive: a thump for every
+// connected workspace, or /version when there is none.
+func (l *link) checks() []func(context.Context) error {
 	if len(l.grants) == 0 {
-		_, err := l.c.version(ctx)
-		return time.Since(start), err
+		return []func(context.Context) error{func(ctx context.Context) error {
+			_, err := l.c.version(ctx)
+			return err
+		}}
 	}
+	var out []func(context.Context) error
 	for _, g := range l.grants {
-		if err := l.c.thump(ctx, g.WorkspaceID); err != nil {
+		out = append(out, func(ctx context.Context) error { return l.c.thump(ctx, g.WorkspaceID) })
+	}
+	return out
+}
+
+// ping runs every check once and returns the round-trip time.
+func (l *link) ping(ctx context.Context) (time.Duration, error) {
+	start := time.Now()
+	for _, check := range l.checks() {
+		if err := check(ctx); err != nil {
 			return 0, err
 		}
 	}
 	return time.Since(start), nil
+}
+
+// heartbeat runs every check, repeating one that goes unanswered over UDP.
+// An answer from QLab, even a refusal, is final.
+func (s *Session) heartbeat(ctx context.Context, l *link) error {
+	tries, wait := 1, s.opts.Timeout
+	if !l.c.tcp {
+		tries, wait = heartbeatTries, s.opts.Timeout/2
+	}
+	for _, check := range l.checks() {
+		for try := 1; ; try++ {
+			cctx, cancel := context.WithTimeout(ctx, wait)
+			err := check(cctx)
+			unanswered := cctx.Err() != nil && ctx.Err() == nil
+			cancel()
+			if err == nil {
+				break
+			}
+			if !unanswered || try >= tries {
+				return err
+			}
+			s.log.Debug("heartbeat unanswered, trying again", "try", try)
+		}
+	}
+	return nil
 }
 
 // end finishes the session once: Err, the Disconnected state, then Done.
@@ -384,21 +505,24 @@ func (s *Session) setState(st State, cause error) {
 	}
 	s.log.Info("state", "state", st.String(), "cause", cause)
 	if s.opts.OnState != nil {
-		s.opts.OnState(st, cause)
+		s.callbacks.post(func() { s.opts.OnState(s, st, cause) })
 	}
 }
 
 // Close says goodbye to QLab (/disconnect, and over UDP withdraws the
-// keep-alive), closes the connection and ends the session with ErrClosed.
+// keep-alive), closes the connection and ends the session with ErrClosed. It
+// doesn't wait for callbacks, so they may call it.
 func (s *Session) Close() error {
 	s.cancel()
 	<-s.runDone
 	if l := s.link.Swap(nil); l != nil {
 		if len(l.grants) > 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), goodbyeTimeout)
 			if !l.c.tcp {
-				l.c.send("/udpKeepAlive", false)
+				l.c.send(ctx, "/udpKeepAlive", false)
 			}
-			l.c.send("/disconnect")
+			l.c.send(ctx, "/disconnect")
+			cancel()
 		}
 		l.c.close()
 	}
@@ -418,15 +542,15 @@ func (s *Session) current() (*link, error) {
 	}
 }
 
-// Send transmits a message without waiting for anything. Args are int32,
-// float32, string, bool or nil. A message identical to the previous one is
+// Send transmits a message without waiting for a reply. See osc.Encode for
+// the argument types; plain Go numbers work. A message identical to the previous one is
 // sent anyway, and QLab ignores it if it arrives within ~100ms.
 func (s *Session) Send(address string, args ...any) error {
 	l, err := s.current()
 	if err != nil {
 		return err
 	}
-	return l.c.send(address, args...)
+	return l.c.send(context.Background(), address, args...)
 }
 
 // SendRaw transmits an already-encoded OSC packet (unframed; it is SLIP-framed
@@ -436,7 +560,7 @@ func (s *Session) SendRaw(pkt []byte) error {
 	if err != nil {
 		return err
 	}
-	return l.c.sendRaw(pkt)
+	return l.c.sendRaw(context.Background(), pkt)
 }
 
 // Request sends a message and returns QLab's /reply to it, uninterpreted:
@@ -444,6 +568,10 @@ func (s *Session) SendRaw(pkt []byte) error {
 // get a reply, so for an action like /go it waits until ctx ends. Unlike
 // Send, it first waits out QLab's duplicate window, so a repeated query is
 // never swallowed.
+//
+// QLab's replies don't say which request they answer. After a Request has
+// given up, the next one to the same address may therefore take up to 250ms
+// longer while it makes sure it isn't getting the earlier one's late reply.
 func (s *Session) Request(ctx context.Context, address string, args ...any) (osc.Message, error) {
 	l, err := s.current()
 	if err != nil {
@@ -471,13 +599,14 @@ func (s *Session) Workspaces(ctx context.Context) ([]Workspace, error) {
 	return l.c.workspaces(ctx)
 }
 
-// Ping runs the heartbeat check now and returns its round-trip time.
+// Ping runs the heartbeat check once, now, and returns its round-trip time.
+// Over UDP a single lost packet makes it fail, unlike the heartbeat itself.
 func (s *Session) Ping(ctx context.Context) (time.Duration, error) {
 	l, err := s.current()
 	if err != nil {
 		return 0, err
 	}
-	return s.ping(ctx, l)
+	return l.ping(ctx)
 }
 
 // Grants lists the workspaces the current connection was granted; empty for

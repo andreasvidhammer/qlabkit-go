@@ -12,9 +12,35 @@ import (
 	"strings"
 )
 
-// Encode builds an OSC message. Each arg is int32, float32, string, bool or nil.
+// Impulse is the OSC 1.1 "I" argument (infinitum, or bang). It carries no data.
+type Impulse struct{}
+
+// TimeTag is an OSC "t" argument: a 64-bit NTP timestamp.
+type TimeTag uint64
+
+// ErrUnknownType is Decode's error for an argument type it can't size. The
+// whole message is discarded, as OSC 1.0 asks: skipping just that argument
+// would misread every one after it.
+var ErrUnknownType = errors.New("osc: unknown argument type")
+
+// Encode builds an OSC message. Args and the OSC types they are sent as:
+//
+//	int32, int      i (an int must fit in 32 bits)
+//	float32, float64 f (a float64 is rounded)
+//	string          s
+//	[]byte          b
+//	bool, nil       T or F, N
+//	int64           h
+//	TimeTag         t
+//	Impulse         I
+//
+// int and float64 are what Go makes of plain literals, so they map to the
+// types every OSC receiver understands.
 func Encode(address string, args ...any) ([]byte, error) {
 	var b bytes.Buffer
+	if strings.IndexByte(address, 0) >= 0 {
+		return nil, errNUL
+	}
 	tags := ","
 	var body bytes.Buffer
 	for _, a := range args {
@@ -22,10 +48,42 @@ func Encode(address string, args ...any) ([]byte, error) {
 		case int32:
 			tags += "i"
 			binary.Write(&body, binary.BigEndian, v)
+		case int:
+			if v < math.MinInt32 || v > math.MaxInt32 {
+				return nil, fmt.Errorf("osc: int %d does not fit in int32", v)
+			}
+			tags += "i"
+			binary.Write(&body, binary.BigEndian, int32(v))
+		case int64:
+			tags += "h"
+			binary.Write(&body, binary.BigEndian, v)
 		case float32:
 			tags += "f"
 			binary.Write(&body, binary.BigEndian, math.Float32bits(v))
+		case float64:
+			f := float32(v)
+			if math.IsInf(float64(f), 0) && !math.IsInf(v, 0) {
+				return nil, fmt.Errorf("osc: float64 %g does not fit in float32", v)
+			}
+			tags += "f"
+			binary.Write(&body, binary.BigEndian, math.Float32bits(f))
+		case []byte:
+			if uint64(len(v)) > math.MaxInt32 {
+				return nil, errors.New("osc: blob too large")
+			}
+			tags += "b"
+			binary.Write(&body, binary.BigEndian, int32(len(v)))
+			body.Write(v)
+			body.Write(make([]byte, (4-len(v)%4)%4))
+		case TimeTag:
+			tags += "t"
+			binary.Write(&body, binary.BigEndian, uint64(v))
+		case Impulse:
+			tags += "I"
 		case string:
+			if strings.IndexByte(v, 0) >= 0 {
+				return nil, errNUL
+			}
 			tags += "s"
 			writeString(&body, v)
 		case bool:
@@ -53,16 +111,21 @@ func writeString(b *bytes.Buffer, s string) {
 	}
 }
 
-var errShort = errors.New("osc: truncated packet")
+var (
+	errShort = errors.New("osc: truncated packet")
+	errNUL   = errors.New("osc: string contains a NUL byte")
+)
 
-// Message is a decoded OSC message.
+// Message is a decoded OSC message. Args hold int32, float32, string,
+// []byte, bool, nil, int64, float64, TimeTag or Impulse.
 type Message struct {
 	Address string
 	Args    []any
 }
 
 // String renders the message the way ParseLine reads it back: strings
-// quoted, nil as "nil", everything else as Go prints it.
+// quoted, nil as "nil", everything else as Go prints it. Blobs are shown by
+// size only, and don't read back.
 func (m Message) String() string {
 	var b strings.Builder
 	b.WriteString(m.Address)
@@ -71,6 +134,10 @@ func (m Message) String() string {
 		switch v := a.(type) {
 		case string:
 			b.WriteString(strconv.Quote(v))
+		case []byte:
+			fmt.Fprintf(&b, "<blob %d bytes>", len(v))
+		case Impulse:
+			b.WriteString("<impulse>")
 		case nil:
 			b.WriteString("nil")
 		default:
@@ -81,26 +148,29 @@ func (m Message) String() string {
 }
 
 // Decode parses a message or bundle, flattening bundles into their messages.
+// A bundle element that can't be decoded doesn't take the others with it:
+// the rest are returned along with the first error.
 func Decode(pkt []byte) ([]Message, error) {
 	if bytes.HasPrefix(pkt, []byte("#bundle\x00")) {
 		if len(pkt) < 16 { // "#bundle\0" + 8-byte time tag
 			return nil, errShort
 		}
 		var out []Message
+		var firstErr error
 		p := pkt[16:]
 		for len(p) >= 4 {
-			n := int(binary.BigEndian.Uint32(p))
-			if len(p) < 4+n {
-				return out, errShort
-			}
-			ms, err := Decode(p[4 : 4+n])
+			elem, rest, err := readSized(p)
 			if err != nil {
 				return out, err
 			}
+			ms, err := Decode(elem)
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
 			out = append(out, ms...)
-			p = p[4+n:]
+			p = rest
 		}
-		return out, nil
+		return out, firstErr
 	}
 	addr, p, err := readString(pkt)
 	if err != nil {
@@ -147,25 +217,49 @@ func Decode(pkt []byte) ([]Message, error) {
 			}
 			m.Args = append(m.Args, s)
 		case 'b':
-			if len(p) < 4 {
+			blob, rest, err := readSized(p)
+			if err != nil {
+				return nil, err
+			}
+			pad := (4 - len(blob)%4) % 4
+			if len(rest) < pad {
 				return nil, errShort
 			}
-			n := int(binary.BigEndian.Uint32(p))
-			padded := 4 + (n+3)/4*4
-			if len(p) < padded {
+			// Copied: callers may reuse the packet's buffer.
+			m.Args = append(m.Args, append([]byte{}, blob...))
+			p = rest[pad:]
+		case 't':
+			if len(p) < 8 {
 				return nil, errShort
 			}
-			m.Args = append(m.Args, fmt.Sprintf("<blob %d bytes>", n))
-			p = p[padded:]
+			m.Args = append(m.Args, TimeTag(binary.BigEndian.Uint64(p)))
+			p = p[8:]
+		case 'I':
+			m.Args = append(m.Args, Impulse{})
 		case 'T':
 			m.Args = append(m.Args, true)
 		case 'F':
 			m.Args = append(m.Args, false)
 		case 'N':
 			m.Args = append(m.Args, nil)
+		default:
+			return nil, fmt.Errorf("%w %q in %s", ErrUnknownType, t, addr)
 		}
 	}
 	return []Message{m}, nil
+}
+
+// readSized splits off a block preceded by its 32-bit length.
+func readSized(p []byte) (block, rest []byte, err error) {
+	if len(p) < 4 {
+		return nil, nil, errShort
+	}
+	n := binary.BigEndian.Uint32(p)
+	p = p[4:]
+	if uint64(n) > uint64(len(p)) {
+		return nil, nil, errShort
+	}
+	return p[:n], p[n:], nil
 }
 
 func readString(p []byte) (string, []byte, error) {

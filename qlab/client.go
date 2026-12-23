@@ -3,8 +3,10 @@ package qlab
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net"
-	"strings"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -20,10 +22,12 @@ type Packet struct {
 	Err      error         // decode error, if Data is not valid OSC
 }
 
-// hooks are the caller's taps on one client.
+// hooks are the caller's taps on one client. They run on the goroutine that
+// reads the socket or sends, so they must only hand off (see dispatcher).
 type hooks struct {
 	onMessage func(osc.Message)
 	trace     func(Packet)
+	log       *slog.Logger
 }
 
 // client is one transport connection to a QLab application: framing,
@@ -32,14 +36,12 @@ type hooks struct {
 type client struct {
 	tcp    bool
 	conn   net.Conn     // TCP only
+	writes chan *write  // TCP only
 	mux    *udpMux      // UDP only
 	dest   *net.UDPAddr // UDP only
 	remote string
 	out    *sender
 	hooks  hooks
-
-	mu      sync.Mutex
-	waiters map[string][]chan osc.Message // sent address -> FIFO of pending requests
 
 	done     chan struct{}
 	err      error // set before done closes
@@ -48,16 +50,16 @@ type client struct {
 
 func newClient(remote string, h hooks) *client {
 	return &client{
-		remote:  remote,
-		hooks:   h,
-		waiters: map[string][]chan osc.Message{},
-		done:    make(chan struct{}),
+		remote: remote,
+		hooks:  h,
+		done:   make(chan struct{}),
 	}
 }
 
 // dial opens network ("tcp" or "udp") to address. Over UDP it joins the
-// process-wide reply socket on replyPort; see udpMux.
-func dial(ctx context.Context, network, address string, replyPort int, h hooks) (*client, error) {
+// process-wide reply socket on replyPort; see udpMux. Over TCP, a single write
+// that takes longer than writeTimeout ends the client.
+func dial(ctx context.Context, network, address string, replyPort int, writeTimeout time.Duration, h hooks) (*client, error) {
 	switch network {
 	case "tcp":
 		var d net.Dialer
@@ -66,15 +68,13 @@ func dial(ctx context.Context, network, address string, replyPort int, h hooks) 
 			return nil, err
 		}
 		c := newClient(conn.RemoteAddr().String(), h)
-		c.tcp, c.conn = true, conn
-		c.out = newSender(func(pkt []byte) error {
-			_, err := conn.Write(osc.SlipEncode(pkt))
-			return err
-		})
+		c.tcp, c.conn, c.writes = true, conn, make(chan *write)
+		c.out = newSender(c.writeTCP)
+		go c.runTCPWrites(writeTimeout)
 		go c.readTCP()
 		return c, nil
 	case "udp":
-		dest, err := net.ResolveUDPAddr("udp", address)
+		dest, err := resolveUDP(ctx, address)
 		if err != nil {
 			return nil, err
 		}
@@ -86,6 +86,85 @@ func dial(ctx context.Context, network, address string, replyPort int, h hooks) 
 		return c, nil
 	default:
 		return nil, errors.New("qlab: unsupported network " + network)
+	}
+}
+
+// resolveUDP is net.ResolveUDPAddr, which prefers IPv4 too, but gives up with ctx.
+func resolveUDP(ctx context.Context, address string) (*net.UDPAddr, error) {
+	host, service, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	port, err := net.DefaultResolver.LookupPort(ctx, "udp", service)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	best := ips[0]
+	for _, ip := range ips {
+		if ip.Unmap().Is4() {
+			best = ip
+			break
+		}
+	}
+	return net.UDPAddrFromAddrPort(netip.AddrPortFrom(best.Unmap(), uint16(port))), nil
+}
+
+// write is one framed packet for the writer goroutine.
+type write struct {
+	data     []byte
+	starting func()     // called just before the write, if set
+	result   chan error // buffered
+}
+
+// runTCPWrites is the only goroutine that writes to the connection, so a peer
+// that stops reading blocks nobody else: whoever is waiting in writeTCP can
+// give up. A write that fails or times out may have left half a frame behind,
+// so it ends the client.
+func (c *client) runTCPWrites(timeout time.Duration) {
+	for {
+		select {
+		case <-c.done:
+			return
+		case w := <-c.writes:
+			if w.starting != nil {
+				w.starting()
+			}
+			c.conn.SetWriteDeadline(time.Now().Add(timeout))
+			_, err := c.conn.Write(w.data)
+			if err != nil {
+				if errors.Is(err, net.ErrClosed) {
+					err = ErrClosed
+				}
+				c.fail(fmt.Errorf("write: %w", err))
+				c.conn.Close()
+			}
+			w.result <- err
+		}
+	}
+}
+
+// writeTCP queues pkt and waits until it is written. If ctx ends first, pkt
+// is not sent, unless its write had already started.
+func (c *client) writeTCP(ctx context.Context, pkt []byte, starting func()) error {
+	w := &write{data: osc.SlipEncode(pkt), starting: starting, result: make(chan error, 1)}
+	select {
+	case c.writes <- w:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return c.err
+	}
+	select {
+	case err := <-w.result:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return c.err
 	}
 }
 
@@ -116,16 +195,16 @@ func (c *client) readTCP() {
 			if errors.Is(err, net.ErrClosed) {
 				err = ErrClosed
 			}
-			c.conn.Close()
 			c.fail(err)
+			c.conn.Close()
 			return
 		}
 		for _, p := range slip.Feed(buf[:n]) {
 			msgs, err := osc.Decode(p)
 			c.traceIn(p, msgs, err)
 			for _, m := range msgs {
-				if !c.deliverReply(m) {
-					c.dispatch(m)
+				for _, u := range deliver([]*sender{c.out}, m) {
+					c.dispatch(u)
 				}
 			}
 		}
@@ -139,6 +218,9 @@ func (c *client) dispatch(m osc.Message) {
 }
 
 func (c *client) traceIn(pkt []byte, msgs []osc.Message, err error) {
+	if err != nil {
+		c.hooks.log.Warn("ignoring undecodable OSC", "from", c.remote, "error", err)
+	}
 	if c.hooks.trace != nil {
 		c.hooks.trace(Packet{Remote: c.remote, Data: append([]byte(nil), pkt...), Messages: msgs, Err: err})
 	}
@@ -152,20 +234,20 @@ func (c *client) traceOut(pkt []byte) {
 }
 
 // sendRaw writes one already-encoded OSC packet.
-func (c *client) sendRaw(pkt []byte) error {
-	if err := c.out.send(pkt); err != nil {
+func (c *client) sendRaw(ctx context.Context, pkt []byte) error {
+	if err := c.out.send(ctx, pkt); err != nil {
 		return err
 	}
 	c.traceOut(pkt)
 	return nil
 }
 
-func (c *client) send(address string, args ...any) error {
+func (c *client) send(ctx context.Context, address string, args ...any) error {
 	pkt, err := osc.Encode(address, args...)
 	if err != nil {
 		return err
 	}
-	return c.sendRaw(pkt)
+	return c.sendRaw(ctx, pkt)
 }
 
 // request sends a message and waits for QLab's /reply to it, returned as is.
@@ -176,127 +258,22 @@ func (c *client) request(ctx context.Context, address string, args ...any) (osc.
 	if err != nil {
 		return osc.Message{}, err
 	}
-	ch := make(chan osc.Message, 1)
-	c.mu.Lock()
-	c.waiters[address] = append(c.waiters[address], ch)
-	c.mu.Unlock()
-
-	if err := c.out.sendFresh(ctx, pkt); err != nil {
-		c.dropWaiter(address, ch)
-		return osc.Message{}, err
-	}
-	c.traceOut(pkt)
-	select {
-	case m := <-ch:
-		c.out.touch(pkt)
-		return m, nil
-	case <-ctx.Done():
-		c.dropWaiter(address, ch)
-		return osc.Message{}, ctx.Err()
-	case <-c.done:
-		return osc.Message{}, c.err
-	}
-}
-
-func (c *client) dropWaiter(address string, ch chan osc.Message) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	q := c.waiters[address]
-	for i, w := range q {
-		if w == ch {
-			c.waiters[address] = append(q[:i], q[i+1:]...)
-			break
-		}
-	}
-	if len(c.waiters[address]) == 0 {
-		delete(c.waiters, address)
-	}
-}
-
-// deliverReply hands a /reply message to the oldest request waiting on its
-// address. The OSC address mirrors what was sent ("/reply" + address); the
-// JSON "address" field is checked too in case the two ever differ.
-func (c *client) deliverReply(m osc.Message) bool {
-	if !strings.HasPrefix(m.Address, "/reply/") {
-		return false
-	}
-	keys := []string{strings.TrimPrefix(m.Address, "/reply")}
-	if e, ok := parseEnvelope(m); ok && e.Address != keys[0] {
-		keys = append(keys, e.Address)
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, key := range keys {
-		if q := c.waiters[key]; len(q) > 0 {
-			q[0] <- m
-			if len(q) == 1 {
-				delete(c.waiters, key)
-			} else {
-				c.waiters[key] = q[1:]
-			}
-			return true
-		}
-	}
-	return false
-}
-
-// duplicateWindow covers QLab silently ignoring a message byte-identical to
-// the one it received just before (measured at 80–100ms from QLab's receipt,
-// over both UDP and TCP; a different message in between resets it).
-const duplicateWindow = 150 * time.Millisecond
-
-// sender serialises writes to one QLab endpoint and remembers when each
-// packet last went out, so requests can avoid QLab's duplicate window.
-type sender struct {
-	mu    sync.Mutex
-	last  map[string]time.Time // packet bytes -> last sent (or answered)
-	write func([]byte) error
-}
-
-func newSender(write func([]byte) error) *sender {
-	return &sender{last: map[string]time.Time{}, write: write}
-}
-
-// send writes pkt immediately. A duplicate inside QLab's window is dropped by
-// QLab, which is what a double-fired action wants.
-func (s *sender) send(pkt []byte) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.writeLocked(pkt)
-}
-
-// sendFresh first waits out QLab's duplicate window for pkt, since a
-// swallowed request would otherwise hang until its deadline.
-func (s *sender) sendFresh(ctx context.Context, pkt []byte) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if wait := duplicateWindow - time.Since(s.last[string(pkt)]); wait > 0 {
+	w := &waiter{ch: make(chan osc.Message, 1)}
+	err = c.out.sendFresh(ctx, pkt, func() { c.out.expect(address, w) })
+	if err == nil {
+		c.traceOut(pkt)
 		select {
-		case <-time.After(wait):
+		case m := <-w.ch:
+			c.out.touch(pkt)
+			return m, nil
 		case <-ctx.Done():
-			return ctx.Err()
+			err = ctx.Err()
+		case <-c.done:
+			err = c.err
 		}
 	}
-	return s.writeLocked(pkt)
-}
-
-// touch restarts pkt's window when its reply arrives: QLab's window runs from
-// when *it* received the message, which on a slow link is well after we sent it.
-func (s *sender) touch(pkt []byte) {
-	s.mu.Lock()
-	s.last[string(pkt)] = time.Now()
-	s.mu.Unlock()
-}
-
-func (s *sender) writeLocked(pkt []byte) error {
-	now := time.Now()
-	s.last[string(pkt)] = now
-	if len(s.last) > 64 {
-		for k, t := range s.last {
-			if now.Sub(t) > duplicateWindow {
-				delete(s.last, k)
-			}
-		}
+	if m, ok := c.out.abandon(address, w); ok {
+		return m, nil
 	}
-	return s.write(pkt)
+	return osc.Message{}, err
 }

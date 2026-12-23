@@ -3,6 +3,7 @@ package qlab
 import (
 	"context"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -14,8 +15,9 @@ type Listing struct {
 }
 
 // BrowseWorkspaces is Browse plus each server's open workspaces, which Bonjour
-// doesn't advertise. It lists them over a short-lived NoWorkspace connection
-// when a server appears and every o.Poll after that, and calls onChange with
+// doesn't advertise. It lists them when a server appears and every o.Poll
+// after that, over one NoWorkspace connection per server that stays open for
+// as long as the server is there, and calls onChange with
 // the full list, sorted like Browse, whenever anything changes. A server is
 // included once its first query has finished.
 func BrowseWorkspaces(ctx context.Context, o BrowseOptions, onChange func([]Listing)) error {
@@ -33,33 +35,92 @@ func BrowseWorkspaces(ctx context.Context, o BrowseOptions, onChange func([]List
 		})
 		cancel() // a failed browse ends the watch too
 	}()
-	watchWorkspaces(ctx, servers, o.Poll, listWorkspaces, onChange)
+	l := &lister{sessions: map[string]*Session{}}
+	defer l.close()
+	watchWorkspaces(ctx, servers, o.Poll, l.list, l.drop, onChange)
 	return <-errc
 }
 
-// listWorkspaces asks s for its workspaces over a connection of its own,
-// preferring TCP, which needs no reply port.
-func listWorkspaces(ctx context.Context, s Server) ([]Workspace, error) {
+// lister asks servers for their workspaces, keeping each TCP connection for
+// the next time. The caller runs at most one list per server at a time.
+type lister struct {
+	mu       sync.Mutex
+	sessions map[string]*Session // by Server.Key; absent while in use
+}
+
+const listTimeout = 2 * time.Second // for one step: opening, or asking
+
+func (l *lister) list(ctx context.Context, s Server) ([]Workspace, error) {
+	if sess := l.take(s.Key()); sess != nil {
+		ws, err := ask(ctx, sess)
+		if err == nil {
+			l.put(s.Key(), sess)
+			return ws, nil
+		}
+		sess.Close() // likely stale: QLab restarted, or the network changed
+	}
 	network := "tcp"
 	if s.TCPPort == 0 {
 		network = "udp"
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	octx, cancel := context.WithTimeout(ctx, listTimeout)
 	defer cancel()
-	sess, err := Open(ctx, s.Target(network), Options{
-		Scope: NoWorkspace, Timeout: 2 * time.Second, Attempts: 1, Heartbeat: -1,
+	sess, err := Open(octx, s.Target(network), Options{
+		Scope: NoWorkspace, Timeout: listTimeout, Attempts: 1, Heartbeat: -1, ReconnectFor: -1,
 	})
 	if err != nil {
 		return nil, err
 	}
-	defer sess.Close()
+	ws, err := ask(ctx, sess)
+	if err != nil || network == "udp" { // don't sit on the UDP reply port between polls
+		sess.Close()
+		return ws, err
+	}
+	l.put(s.Key(), sess)
+	return ws, nil
+}
+
+func ask(ctx context.Context, sess *Session) ([]Workspace, error) {
+	ctx, cancel := context.WithTimeout(ctx, listTimeout)
+	defer cancel()
 	return sess.Workspaces(ctx)
 }
 
+func (l *lister) take(key string) *Session {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	sess := l.sessions[key]
+	delete(l.sessions, key)
+	return sess
+}
+
+func (l *lister) put(key string, sess *Session) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.sessions[key] = sess
+}
+
+// drop closes the connection kept for a server, if any.
+func (l *lister) drop(key string) {
+	if sess := l.take(key); sess != nil {
+		sess.Close()
+	}
+}
+
+func (l *lister) close() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, sess := range l.sessions {
+		sess.Close()
+	}
+	clear(l.sessions)
+}
+
 // watchWorkspaces keeps one Listing per server in servers, querying each
-// with list (at most one query per server at a time), until ctx is done.
+// with list (at most one query per server at a time), until ctx is done and
+// the last query has returned. It calls drop when a server is gone.
 func watchWorkspaces(ctx context.Context, servers <-chan []Server, poll time.Duration,
-	list func(context.Context, Server) ([]Workspace, error), onChange func([]Listing)) {
+	list func(context.Context, Server) ([]Workspace, error), drop func(key string), onChange func([]Listing)) {
 	if poll <= 0 {
 		poll = 5 * time.Second
 	}
@@ -69,6 +130,8 @@ func watchWorkspaces(ctx context.Context, servers <-chan []Server, poll time.Dur
 		err error
 	}
 	results := make(chan result)
+	var queries sync.WaitGroup
+	defer queries.Wait()
 	var known []Server
 	listed := map[string]Listing{}
 	busy := map[string]bool{}
@@ -80,7 +143,9 @@ func watchWorkspaces(ctx context.Context, servers <-chan []Server, poll time.Dur
 			return
 		}
 		busy[k] = true
+		queries.Add(1)
 		go func() {
+			defer queries.Done()
 			ws, err := list(ctx, s)
 			select {
 			case results <- result{k, ws, err}:
@@ -119,6 +184,9 @@ func watchWorkspaces(ctx context.Context, servers <-chan []Server, poll time.Dur
 			for k := range listed {
 				if !present[k] {
 					delete(listed, k)
+					if !busy[k] { // else when its query returns
+						drop(k)
+					}
 				}
 			}
 			emit()
@@ -131,6 +199,8 @@ func watchWorkspaces(ctx context.Context, servers <-chan []Server, poll time.Dur
 			if slices.ContainsFunc(known, func(s Server) bool { return s.Key() == r.key }) {
 				listed[r.key] = Listing{Workspaces: r.ws, Err: r.err}
 				emit()
+			} else {
+				drop(r.key)
 			}
 		}
 	}

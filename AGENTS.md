@@ -56,7 +56,8 @@ expires records while packets are arriving. The design rests on a **derive-and-d
 `Browse` keeps a raw record `cache` (PTR, SRV, TXT, addresses). Each time a packet arrives or the
 1-second tick fires, it rebuilds a sorted `[]Instance` snapshot and calls `OnChange` only if that
 snapshot differs from the last one. Add, update and remove all fall out of that one comparison,
-so don't add separate event paths.
+so don't add separate event paths. The same loop lists the network interfaces every 2 s
+(`updateIfaces`: join new ones, forget addresses from lost ones) and replaces a socket that failed.
 
 Non-obvious rules the tests lock in:
 - **Addresses are cached by (interface index, host).** The cache-flush bit applies per
@@ -79,31 +80,43 @@ Non-obvious rules the tests lock in:
   into one `Server` per QLab *app*, and re-sorts the union of their addresses (`mdns.SortAddrs`):
   each instance is sorted, but the `_tcp` record can resolve only on `lo0` while `_udp` already
   has the LAN address, which put `fe80::1%lo0` first. Workspaces are not advertised; list them
-  with `/workspaces` over OSC. `Server.Key()` uses TXT `uid`. `Build` is QLab's
+  with `/workspaces` over OSC. `Server.Key()` is TXT `uid` plus the port: a workspace
+  with its own port makes one app advertise two instances with the same `uid` (live on 5.6.6). `Build` is QLab's
   `CFBundleVersion`; take the display version from `/version`, or from a workspace's `version`
   field in the `/workspaces` reply (it is the QLab version, e.g. `5.6.2`).
 - **`workspaces.go`:** `BrowseWorkspaces` is `Browse` plus each server's open workspaces, for
   apps that show a flat workspace list. It queries a server when it appears and every `Poll`
-  (5 s) after that, because opening or closing a workspace changes no Bonjour record. Each query
-  is a short-lived `NoWorkspace` session, over TCP when advertised (no reply port needed), with at
-  most one in flight per server. It uses the same derive-and-diff idea as `internal/mdns`:
+  (5 s) after that, because opening or closing a workspace changes no Bonjour record. `lister`
+  keeps one `NoWorkspace` TCP session per server and replaces it when a query on it fails. A server
+  without TCP gets a short-lived UDP session instead, so the reply port isn't held between polls.
+  At most one query is in flight per server. It uses the same derive-and-diff idea as `internal/mdns`:
   `onChange` fires only when the list differs, and a server appears once its first query
   finishes.
 - **`target.go`:** `Target` is what `Open` takes, from `ParseTarget` (manual) or
   `Server.Target` (discovered). Both are dialled the same way.
-- **`client.go`:** unexported `client`, one transport connection. Each `request` registers a
-  waiter in a FIFO keyed by the address it sent. `deliverReply` matches `"/reply"+address`,
-  falling back to the JSON `address` field. Anything that matches no waiter goes to
-  `Options.OnMessage`, called on the read goroutine. `Trace` sees every packet.
+- **`client.go`:** unexported `client`, one transport connection. TCP writes go through one writer
+  goroutine with a write deadline, so a peer that stops reading can't block `Close`, a heartbeat or
+  a `Request` past its context. Anything that matches no waiter goes to `Options.OnMessage`. `Trace`
+  sees every packet.
+- **`sender.go`:** per QLab endpoint, the duplicate window and the FIFO of pending requests by
+  address. A request is queued right before its packet is written, so queue order is send order.
+  Its lock is never held while waiting, or a repeated `Request` would delay a `/go`. `deliver`
+  matches `"/reply"+address`, falling back to the JSON `address` field. An abandoned request stays
+  queued for `lateWindow` to absorb its late reply; see the comment on `waiter` before touching this.
+- **`dispatcher.go`:** the per-session callback queue. Callbacks never run on a goroutine that reads
+  a socket, so they may call `Request`, and a slow one can't delay another session.
 - **`udp.go`:** `udpMux`, one socket per process on the UDP reply port, shared by every UDP
   client and routed by source IP (`IP.Equal`: the socket is dual-stack). Clients aimed at the
-  same QLab share one `sender`, so the duplicate window spans them.
+  same QLab share one `sender`, so the duplicate window and reply order span them.
 - **`handshake.go`:** `/connect`, `/workspaces`, `/version`, `/thump`, and the error values.
-  `definite()` marks QLab's own answers, which are never retried.
+  `definite()` marks QLab's own answers, which are never retried, except `ErrNoWorkspace` while
+  reconnecting (`reconnectable()`): a restarted QLab answers before its workspace is open.
 - **`session.go`:** `Open` returns a connected `Session`. One goroutine (`run`) heartbeats,
-  and on loss redials and repeats the handshake up to `Attempts` times, then ends. A Session
+  and on loss redials and repeats the handshake for up to `ReconnectFor`, then ends (`Attempts`
+  is for `Open`). Over UDP, `heartbeatTries` unanswered checks in a row count as a loss. A Session
   runs once, with no restart: to try again, `Open` a new one. That rules out
-  restart-after-failure bugs. `OnState` must not call `Close` (deadlock).
+  restart-after-failure bugs. Callbacks get the Session as an argument, because they can run
+  before `Open` returns, and may call `Close`, so `Close` must never wait for them.
 
 QLab behaviours the client depends on, all found by live measurement (details in README):
 - **QLab ignores a message byte-identical to the previous one if it arrives within ~100 ms**,
@@ -143,7 +156,7 @@ Any macOS GUI app built on this library needs `NSLocalNetworkUsageDescription` a
   them out of the repo.
 - The exported API is public: apps outside this repo depend on it, so avoid needless breaking
   changes.
-- Retry policy: bounded attempts, no retry on a definite rejection, terminal disconnect with a
-  cause.
+- Retry policy: bounded attempts or time, no retry on a definite rejection, terminal disconnect
+  with a cause.
 - Use made-up names, UIDs, workspace IDs and passcodes in tests and docs, never values captured
   from a real machine.

@@ -22,6 +22,13 @@ var (
 	ErrClosed             = errors.New("qlab: connection closed")
 )
 
+// reconnectable reports whether a reconnect should try again after err. That
+// is every failure Open would retry, plus ErrNoWorkspace: a restarted QLab
+// answers before it has reopened the workspace.
+func reconnectable(err error) bool {
+	return !definite(err) || errors.Is(err, ErrNoWorkspace)
+}
+
 // definite reports whether err is QLab's actual answer, which retrying will
 // not change, rather than a transport failure that it might.
 func definite(err error) bool {

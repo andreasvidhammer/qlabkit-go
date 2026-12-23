@@ -12,7 +12,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
-	"sync"
+	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
@@ -50,7 +50,9 @@ var (
 	groupAddr = &net.UDPAddr{IP: group, Port: 5353}
 )
 
-// Browse runs until ctx is cancelled, reporting through cfg.OnChange.
+// Browse runs until ctx is cancelled, reporting through cfg.OnChange. It keeps
+// up with interfaces that come and go, including starting with none, and
+// replaces its socket if that fails.
 func Browse(ctx context.Context, cfg Config) error {
 	if len(cfg.Services) == 0 {
 		return errors.New("mdns: no services to browse")
@@ -62,27 +64,64 @@ func Browse(ctx context.Context, cfg Config) error {
 		cfg.Logf = func(string, ...any) {}
 	}
 
-	b := &browser{cfg: cfg, c: newCache()}
+	return newBrowser(cfg).run(ctx)
+}
+
+const (
+	// ifaceCheck is how often the network interfaces are listed again, to
+	// notice a cable, a Wi-Fi network or a changed address.
+	ifaceCheck = 2 * time.Second
+	// reopenDelay is the least time between two sockets.
+	reopenDelay = time.Second
+)
+
+func newBrowser(cfg Config) *browser {
+	b := &browser{cfg: cfg, c: newCache(), listIfaces: multicastIfaces, listen: listen}
+	b.send = b.multicast
 	for _, s := range cfg.Services {
 		b.services = append(b.services, dns.Fqdn(strings.ToLower(s)+".local"))
 	}
-	if err := b.open(); err != nil {
+	return b
+}
+
+func (b *browser) run(ctx context.Context) error {
+	cfg := b.cfg
+	pkts := make(chan packet, 32)
+	dead, err := b.open(ctx, pkts)
+	if err != nil {
 		return err
 	}
-	defer b.pc.Close()
-
-	pkts := make(chan packet, 32)
-	go b.readLoop(ctx, pkts)
+	defer func() {
+		if b.pc != nil {
+			b.pc.Close()
+		}
+	}()
 
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	start := time.Now()
+	opened := start
 	nextQuery, backoff := start, time.Second
-	var lastResolve time.Time
+	var lastIfaces, lastResolve time.Time
 	var last []Instance
 
 	for {
 		now := time.Now()
+		if b.pc == nil && now.Sub(opened) >= reopenDelay {
+			opened = now
+			if dead, err = b.open(ctx, pkts); err != nil {
+				cfg.Logf("mdns: reopen: %v", err)
+			} else {
+				lastIfaces = time.Time{} // joins every interface on the new socket
+				nextQuery, backoff = now, time.Second
+			}
+		}
+		if b.pc != nil && now.Sub(lastIfaces) >= ifaceCheck {
+			lastIfaces = now
+			if b.updateIfaces() { // somewhere new to look: start over
+				nextQuery, backoff = now, time.Second
+			}
+		}
 		if !now.Before(nextQuery) {
 			b.query(b.browseQuestions())
 			nextQuery = now.Add(backoff)
@@ -108,6 +147,10 @@ func Browse(ctx context.Context, cfg Config) error {
 			return ctx.Err()
 		case p := <-pkts:
 			b.c.ingest(p.msg, p.ifIndex, b.legacy, b.services, time.Now(), cfg.Refresh)
+		case err := <-dead:
+			cfg.Logf("mdns: socket failed, reopening: %v", err)
+			b.pc.Close()
+			b.pc, dead = nil, nil
 		case <-tick.C:
 		}
 	}
@@ -123,68 +166,141 @@ type browser struct {
 	services []string // lower-case FQDNs: "_qlab._tcp.local."
 	c        *cache
 
-	pc     *ipv4.PacketConn
-	legacy bool // bound to an ephemeral port: replies are unicast, TTLs capped at 10s
-	ifaces []net.Interface
-	mu     sync.Mutex // serialises SetMulticastInterface+WriteTo
+	pc     *ipv4.PacketConn // nil while waiting to reopen
+	legacy bool             // bound to an ephemeral port: replies are unicast, TTLs capped at 10s
+	ifaces []iface
+
+	// Replaced by tests.
+	listIfaces func() ([]iface, error)
+	listen     func(logf func(string, ...any)) (conn *net.UDPConn, legacy bool, err error)
+	send       func(ifi *net.Interface, pkt []byte) error
 }
 
-func (b *browser) open() error {
-	b.ifaces = multicastIfaces()
-	if len(b.ifaces) == 0 {
-		return errors.New("mdns: no multicast-capable IPv4 interfaces")
-	}
-	// Binding the group address (not 0.0.0.0) makes Go set SO_REUSEPORT, so we
-	// can share 5353 with the system responder (mDNSResponder on macOS).
-	conn, err := net.ListenUDP("udp4", groupAddr)
+// iface is a network interface to browse on, and its IPv4 addresses: a change
+// of address means another network.
+type iface struct {
+	net.Interface
+	addrs string
+}
+
+// open starts receiving on a new socket. If it fails later, dead says why.
+func (b *browser) open(ctx context.Context, pkts chan<- packet) (dead <-chan error, err error) {
+	conn, legacy, err := b.listen(b.cfg.Logf)
 	if err != nil {
-		// RFC 6762 §6.7 "legacy unicast": queries from a non-5353 port get
-		// unicast answers. We miss unsolicited announcements, but browsing works.
-		b.cfg.Logf("mdns: bind 5353 failed (%v), falling back to legacy unicast", err)
-		if conn, err = net.ListenUDP("udp4", &net.UDPAddr{}); err != nil {
-			return fmt.Errorf("mdns: listen: %w", err)
-		}
-		b.legacy = true
+		return nil, err
 	}
+	b.legacy = legacy
 	b.pc = ipv4.NewPacketConn(conn)
 	b.pc.SetControlMessage(ipv4.FlagInterface, true)
 	b.pc.SetMulticastLoopback(true)
 	b.pc.SetMulticastTTL(255)
-	if !b.legacy {
-		for i := range b.ifaces {
-			if err := b.pc.JoinGroup(&b.ifaces[i], &net.UDPAddr{IP: group}); err != nil {
-				b.cfg.Logf("mdns: join %s: %v", b.ifaces[i].Name, err)
-			}
-		}
-	}
-	return nil
+	errc := make(chan error, 1)
+	go readLoop(ctx, b.pc, pkts, errc)
+	return errc, nil
 }
 
-func multicastIfaces() []net.Interface {
-	all, _ := net.Interfaces()
-	var out []net.Interface
+func listen(logf func(string, ...any)) (*net.UDPConn, bool, error) {
+	// Binding the group address (not 0.0.0.0) makes Go set SO_REUSEPORT, so we
+	// can share 5353 with the system responder (mDNSResponder on macOS).
+	conn, err := net.ListenUDP("udp4", groupAddr)
+	if err == nil {
+		return conn, false, nil
+	}
+	// RFC 6762 §6.7 "legacy unicast": queries from a non-5353 port get
+	// unicast answers. We miss unsolicited announcements, but browsing works.
+	logf("mdns: bind 5353 failed (%v), falling back to legacy unicast", err)
+	if conn, err = net.ListenUDP("udp4", &net.UDPAddr{}); err != nil {
+		return nil, false, fmt.Errorf("mdns: listen: %w", err)
+	}
+	return conn, true, nil
+}
+
+// updateIfaces lists the interfaces again, joins the multicast group on new
+// ones, and forgets addresses learnt on those that are gone or have moved to
+// another network. It reports whether there is a new network to query.
+func (b *browser) updateIfaces() bool {
+	cur, err := b.listIfaces()
+	if err != nil {
+		b.cfg.Logf("mdns: list interfaces: %v", err)
+		return false
+	}
+	old := map[int]iface{}
+	for _, ifi := range b.ifaces {
+		old[ifi.Index] = ifi
+	}
+	fresh := false
+	for i := range cur {
+		ifi := &cur[i]
+		o, known := old[ifi.Index]
+		delete(old, ifi.Index)
+		if known && o.addrs != ifi.addrs {
+			b.forget(ifi)
+			known = false
+		}
+		// Joined every time: the system may drop a membership when an interface
+		// goes down and up between two checks. Already being a member is an
+		// error, and fine.
+		if !b.legacy {
+			err := b.pc.JoinGroup(&ifi.Interface, &net.UDPAddr{IP: group})
+			if err != nil && !known && !errors.Is(err, syscall.EADDRINUSE) {
+				b.cfg.Logf("mdns: join %s: %v", ifi.Name, err)
+			}
+		}
+		if !known {
+			b.cfg.Logf("mdns: browsing on %s (%s)", ifi.Name, ifi.addrs)
+			fresh = true
+		}
+	}
+	for _, o := range old {
+		b.cfg.Logf("mdns: %s is gone", o.Name)
+		b.forget(&o)
+	}
+	b.ifaces = cur
+	return fresh
+}
+
+func (b *browser) forget(ifi *iface) {
+	if !b.legacy {
+		b.pc.LeaveGroup(&ifi.Interface, &net.UDPAddr{IP: group}) // fails if it no longer exists
+	}
+	b.c.dropIface(ifi.Index)
+}
+
+// multicastIfaces lists the interfaces worth browsing. Having none is not an
+// error: one may come up later.
+func multicastIfaces() ([]iface, error) {
+	all, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	var out []iface
 	for _, ifi := range all {
 		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagMulticast == 0 {
 			continue
 		}
 		// Skip interfaces without IPv4 (awdl0, llw0, most utun).
 		addrs, _ := ifi.Addrs()
+		var v4 []string
 		for _, a := range addrs {
 			if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil {
-				out = append(out, ifi)
-				break
+				v4 = append(v4, n.String())
 			}
 		}
+		if len(v4) > 0 {
+			sort.Strings(v4)
+			out = append(out, iface{ifi, strings.Join(v4, " ")})
+		}
 	}
-	return out
+	return out, nil
 }
 
-func (b *browser) readLoop(ctx context.Context, out chan<- packet) {
+func readLoop(ctx context.Context, pc *ipv4.PacketConn, out chan<- packet, dead chan<- error) {
 	buf := make([]byte, 9000)
 	for {
-		n, cm, _, err := b.pc.ReadFrom(buf)
+		n, cm, _, err := pc.ReadFrom(buf)
 		if err != nil {
-			return // socket closed by Browse
+			dead <- err // buffered; nobody reads it once Browse has returned
+			return
 		}
 		m := new(dns.Msg)
 		if m.Unpack(buf[:n]) != nil || !m.Response {
@@ -221,16 +337,23 @@ func (b *browser) query(qs []dns.Question) {
 		b.cfg.Logf("mdns: pack: %v", err)
 		return
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	for i := range b.ifaces {
-		if err := b.pc.SetMulticastInterface(&b.ifaces[i]); err != nil {
-			continue
-		}
-		if _, err := b.pc.WriteTo(pkt, nil, groupAddr); err != nil {
-			b.cfg.Logf("mdns: send on %s: %v", b.ifaces[i].Name, err)
+		ifi := &b.ifaces[i].Interface
+		if err := b.send(ifi, pkt); err != nil {
+			b.cfg.Logf("mdns: send on %s: %v", ifi.Name, err)
 		}
 	}
+}
+
+func (b *browser) multicast(ifi *net.Interface, pkt []byte) error {
+	if b.pc == nil {
+		return net.ErrClosed
+	}
+	if err := b.pc.SetMulticastInterface(ifi); err != nil {
+		return err
+	}
+	_, err := b.pc.WriteTo(pkt, nil, groupAddr)
+	return err
 }
 
 // cache holds the four record kinds browsing needs, keyed by lower-case
@@ -372,6 +495,15 @@ func (c *cache) ingest(m *dns.Msg, ifIndex int, legacy bool, services []string, 
 		// Address TTLs (typically 2 minutes for SRV-linked hosts) are refreshed
 		// with every answer; expiry is tracked on the SRV, not per address.
 		c.addr[k][ip] = now
+	}
+}
+
+// dropIface forgets the addresses learnt on an interface.
+func (c *cache) dropIface(index int) {
+	for k := range c.addr {
+		if k.ifIndex == index {
+			delete(c.addr, k)
+		}
 	}
 }
 

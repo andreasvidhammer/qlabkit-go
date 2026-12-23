@@ -61,7 +61,7 @@ type stateLog struct {
 
 func newStateLog() *stateLog { return &stateLog{ch: make(chan State, 32), causes: map[State]error{}} }
 
-func (l *stateLog) record(st State, cause error) {
+func (l *stateLog) record(_ *Session, st State, cause error) {
 	l.mu.Lock()
 	l.causes[st] = cause
 	l.mu.Unlock()
@@ -209,7 +209,7 @@ func TestOnMessageAndTrace(t *testing.T) {
 	var traced []Packet
 	s := open(t, "tcp", newFake().serveTCP(t), Options{
 		Scope:     NoWorkspace,
-		OnMessage: func(m osc.Message) { msgs <- m },
+		OnMessage: func(_ *Session, m osc.Message) { msgs <- m },
 		Trace:     func(p Packet) { mu.Lock(); traced = append(traced, p); mu.Unlock() },
 	})
 	// A Request's reply is claimed; the same reply to a Send is not.
@@ -255,9 +255,10 @@ func contains(ss []string, s string) bool {
 }
 
 func TestReconnectAfterDrop(t *testing.T) {
+	t.Parallel()
 	f := newFake()
 	states := newStateLog()
-	s := open(t, "tcp", f.serveTCP(t), Options{Passcode: "1234", Attempts: 3, OnState: states.record})
+	s := open(t, "tcp", f.serveTCP(t), Options{Passcode: "1234", OnState: states.record})
 	states.await(t, Connected)
 
 	f.dropConns()
@@ -272,11 +273,12 @@ func TestReconnectAfterDrop(t *testing.T) {
 }
 
 func TestHeartbeatLossEndsSession(t *testing.T) {
+	t.Parallel()
 	f := newFake()
 	states := newStateLog()
 	s := open(t, "tcp", f.serveTCP(t), Options{
 		Passcode: "1234", Heartbeat: 50 * time.Millisecond, Timeout: 200 * time.Millisecond,
-		Attempts: 2, OnState: states.record,
+		ReconnectFor: 500 * time.Millisecond, OnState: states.record,
 	})
 	f.mute.Store(true)
 	select {

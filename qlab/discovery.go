@@ -26,9 +26,10 @@ const (
 	ServiceUDP = "_qlab._udp"
 )
 
-// Server is one running QLab application. QLab advertises one Bonjour
-// instance per app, not per workspace: list workspaces with
-// Session.Workspaces once connected.
+// Server is one OSC port of a running QLab application. A workspace set to a
+// port of its own makes QLab advertise a second instance, with the same UID,
+// and is listed only there. Workspaces themselves aren't advertised: list them
+// with Session.Workspaces once connected.
 type Server struct {
 	Name    string       // Bonjour instance name, e.g. "Studio Mac (2)"
 	Host    string       // e.g. "Studio-Mac.local."
@@ -39,10 +40,16 @@ type Server struct {
 	Build   uint64       // TXT "version": QLab's build number (CFBundleVersion); use /version for the display string
 }
 
-// Key identifies the server across updates: the TXT uid when present.
+// Key identifies the server across updates: the TXT uid when present, plus
+// the port, since one QLab app advertises every port it listens on under the
+// same uid.
 func (s Server) Key() string {
 	if s.UID != "" {
-		return s.UID
+		port := s.TCPPort
+		if port == 0 {
+			port = s.UDPPort
+		}
+		return s.UID + ":" + strconv.Itoa(port)
 	}
 	return s.Name + "|" + s.Host
 }
