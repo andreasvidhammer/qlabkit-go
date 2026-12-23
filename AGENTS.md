@@ -6,8 +6,7 @@ This file provides guidance to coding agents working in this repository.
 
 `qlabkit-go` (module `github.com/andreasvidhammer/qlabkit-go`) is a reusable, open-source Go
 library for **discovery, handshake and connection management** with QLab 5 over its **public** OSC
-API. It is verified against live QLab 5.6.2 and 5.6.3. It is meant as a foundation for any Go app
-that talks to QLab, with discovered and typed-in addresses supported equally.
+API. It is verified against live QLab 5.6.2 to 5.6.6. It is meant as a foundation for any Go app that talks to QLab, with discovered and typed-in addresses supported equally.
 
 **Scope rule:** the library is not opinionated about OSC after the connection is made. It
 supports every connection flavour equally (TCP/UDP, discovered/manual, with or without a
@@ -17,8 +16,9 @@ routing, counters or UI, stays in the apps.
 **Ground rule:** everything here is built around the public OSC dictionary
 (https://qlab.app/docs/v5/scripting/osc-dictionary-v5) and what QLab openly advertises over mDNS.
 
-[README.md](README.md) holds the full protocol findings: TXT record format and measured OSC
-behaviours. Keep it current when you learn something new about QLab.
+[README.md](README.md) is a short, human-readable introduction with basic usage. Protocol findings
+and internals belong here, under [QLab protocol findings](#qlab-protocol-findings). Keep that
+section current when you learn something new about QLab.
 
 ## Commands
 
@@ -71,17 +71,22 @@ Non-obvious rules the tests lock in:
 - The socket binds `224.0.0.251:5353`, not `0.0.0.0`, so Go sets SO_REUSEPORT and can share
   the port with mDNSResponder. If that fails, it falls back to legacy unicast. That mode stretches
   TTLs, because unicast answers cap them at 10 s.
+- Queries go out at 1, 2, 4, 8 and 16 s, then every 30 s. Goodbye packets (TTL 0) remove an
+  instance at once.
+- **A new interface, or one with a new address, is queried at once.** Starting without a network is
+  not an error.
+- IPv4 transport only; AAAA records are still collected.
 - Only responses are ingested. Other hosts' queries carry known-answer lists that look like
   answers.
 
 ### `qlab/`
 
 - **`discovery.go`:** merges the `_qlab._tcp` and `_qlab._udp` registrations by (name, host)
-  into one `Server` per QLab *app*, and re-sorts the union of their addresses (`mdns.SortAddrs`):
+  into one `Server` per advertised OSC port, and re-sorts the union of their addresses (`mdns.SortAddrs`):
   each instance is sorted, but the `_tcp` record can resolve only on `lo0` while `_udp` already
   has the LAN address, which put `fe80::1%lo0` first. Workspaces are not advertised; list them
   with `/workspaces` over OSC. `Server.Key()` is TXT `uid` plus the port: a workspace
-  with its own port makes one app advertise two instances with the same `uid` (live on 5.6.6). `Build` is QLab's
+  with its own port makes one app advertise two instances with the same `uid`. `Build` is QLab's
   `CFBundleVersion`; take the display version from `/version`, or from a workspace's `version`
   field in the `/workspaces` reply (it is the QLab version, e.g. `5.6.2`).
 - **`workspaces.go`:** `BrowseWorkspaces` is `Browse` plus each server's open workspaces, for
@@ -118,37 +123,68 @@ Non-obvious rules the tests lock in:
   restart-after-failure bugs. Callbacks get the Session as an argument, because they can run
   before `Open` returns, and may call `Close`, so `Close` must never wait for them.
 
-QLab behaviours the client depends on, all found by live measurement (details in README):
-- **QLab ignores a message byte-identical to the previous one if it arrives within ~100 ms**,
-  over TCP and UDP. `Request` waits this window out, timed from the previous reply's *arrival*:
-  QLab's clock starts when it receives the message, which on Wi-Fi is well after we send it.
-  `Send` deliberately doesn't wait, so double-fired actions stay de-duplicated.
-  `TestRepeatedRequestsAllAnswered` fails if the guard is removed.
-- **UDP replies go to the fixed port 53001, from random source ports.** `/udpReplyPort` is
-  `denied` until a workspace connect succeeds, and the connect reply itself goes to 53001. So
-  UDP binds 53001 (shared via `udpMux`) and filters by source IP only. If another process holds
-  53001, `Open` fails with `ErrReplyPortBusy`. There is no ephemeral-port fallback, since QLab
-  would send the `/udpReplyPort` answer to the busy port anyway.
-- **The `/workspace/{id}/connect` reply data is `ok:<view|edit|control subset>`, `badpass` or
-  `error`.** `ok:` with an *empty* list means accepted with nothing granted: a protected
-  workspace without its passcode. That maps to `ErrNoAccess`. A bare `ok` (the documented form)
-  is accepted with unknown permissions, but never satisfies `Options.Require`.
-- **A bare `/connect` targets the front workspace** and its `/reply/connect` names it in
-  `workspace_id` (live on 5.6.3). That ID is then used for the `/workspace/{id}/thump`
-  heartbeat. Without a passcode, `/connect` takes no argument at all.
-- **QLab accepts several clients at once**: 3 TCP connections, or 3 UDP sessions sharing 53001
-  (live on 5.6.3).
-- **`/updates` is application-level.** `/workspace/{id}/updates` replies `error`.
-  `/udpKeepAlive true` is sent only after a successful UDP connect, because QLab ignores it
-  before then.
-
-`fakeQLab` in `fake_test.go` reproduces these quirks over TCP and UDP. If real QLab turns out to behave
-differently, change the fake to match it and confirm with `qlabscan` against real QLab.
-
 ### macOS Local Network privacy
 
 Any macOS GUI app built on this library needs `NSLocalNetworkUsageDescription` and
 `NSBonjourServices` (`_qlab._tcp`, `_qlab._udp`) in its Info.plist. The README has the snippet.
+
+## QLab protocol findings
+
+All found by live measurement on 5.6.2, 5.6.3 and 5.6.6. The client depends on them.
+
+### What QLab advertises
+
+| Service type | Usual port | Notes |
+|--------------|------------|-------|
+| `_qlab._tcp` | 53000      | OSC over TCP (SLIP-framed) |
+| `_qlab._udp` | 53000      | OSC over UDP |
+
+- **One instance per OSC port, not per workspace.** Usually that is one per running QLab app. But a
+  workspace set to its own port makes the app advertise a second instance, with the same `uid`, and
+  `/workspaces` lists that workspace only on that port (seen on 5.6.6). The instance name is the
+  Mac's computer name (macOS may suffix it, e.g. `(2)`). `/workspaces` needs no passcode.
+- **TXT records** (identical on both types):
+  - `uid=AB12C-DEF-GH345`: opaque per-installation ID, stable across renames.
+  - `version=` followed by **8 raw bytes**, a little-endian integer equal to QLab's
+    `CFBundleVersion` (`E2 15 00 00 00 00 00 00` = 5602 for 5.6.2). It's binary, so DNS tools show
+    it as `\DDD` escapes. Use `/version` for the display string.
+- QLab answers on loopback (127.0.0.1) as well as the LAN interface.
+
+### OSC behaviours
+
+- **QLab ignores a message byte-identical to the previous one if it arrives within ~80–100 ms**,
+  over TCP and UDP. A different message in between resets this. `Request` waits the window out,
+  timed from the previous reply's *arrival*: QLab's clock starts when it receives the message,
+  which on Wi-Fi is well after we send it. Otherwise a repeated query hangs until its timeout.
+  `Send` deliberately doesn't wait, so double-fired actions stay de-duplicated.
+  `TestRepeatedRequestsAllAnswered` fails if the guard is removed.
+- **UDP replies go to the fixed port 53001, from random source ports.** `/udpReplyPort` can move
+  them, but it is `denied` until a workspace connect succeeds, and both that answer and the connect
+  reply go to 53001. So UDP binds 53001 (shared via `udpMux`) and filters by source IP only. If
+  another process holds 53001, `Open` fails with `ErrReplyPortBusy`. There is no ephemeral-port
+  fallback, since QLab would send the `/udpReplyPort` answer to the busy port anyway.
+- **The `/workspace/{id}/connect` reply data is `ok:<view|edit|control subset>`, `badpass` or
+  `error`.** `ok:` with an *empty* list means accepted with nothing granted: a protected
+  workspace without its passcode. That maps to `ErrNoAccess`, and later messages get `denied`. A
+  bare `ok` (the documented form) is accepted with unknown permissions, but never satisfies
+  `Options.Require`.
+- **A bare `/connect` targets the front workspace** and its `/reply/connect` names it in
+  `workspace_id`. That ID is then used for the `/workspace/{id}/thump` heartbeat. Without a
+  passcode, `/connect` takes no argument at all: `/connect ""` is a different message on the wire.
+- **`/updates` is application-level.** `/workspace/{id}/updates` replies `error`.
+- **UDP clients are forgotten after 61 s of silence** unless `/udpKeepAlive true` is sent. The
+  handshake sends it only after a successful UDP connect, because QLab ignores it before then.
+  `Close` withdraws it and sends `/disconnect`.
+- **QLab accepts several clients at once**: 3 TCP connections, or 3 UDP sessions sharing 53001,
+  each with its own heartbeat (live on 5.6.3).
+- **Replies carry no ID**, only the address they answer, so they are matched to requests in the
+  order sent. When a `Request` has timed out, its reply may still come. For 5 s after that, the next
+  `Request` to the same address holds a reply for up to 250 ms to see whether a second one follows,
+  and if so takes that one. This makes a mix-up unlikely, not impossible: a reply later than that
+  can still be taken for the next one's.
+
+`fakeQLab` in `fake_test.go` reproduces these quirks over TCP and UDP. If real QLab turns out to behave
+differently, change the fake to match it and confirm with `qlabscan` against real QLab.
 
 ## Conventions
 
