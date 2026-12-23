@@ -1,0 +1,149 @@
+# AGENTS.md
+
+This file provides guidance to coding agents working in this repository.
+
+## What this is
+
+`qlabkit-go` (module `github.com/andreasvidhammer/qlabkit-go`) is a reusable, open-source Go
+library for **discovery, handshake and connection management** with QLab 5 over its **public** OSC
+API. It is verified against live QLab 5.6.2 and 5.6.3. It is meant as a foundation for any Go app
+that talks to QLab, with discovered and typed-in addresses supported equally.
+
+**Scope rule:** the library is not opinionated about OSC after the connection is made. It
+supports every connection flavour equally (TCP/UDP, discovered/manual, with or without a
+passcode, any workspace scope). App logic, such as subscribing to `/updates`, whitelists,
+routing, counters or UI, stays in the apps.
+
+**Ground rule:** everything here is built around the public OSC dictionary
+(https://qlab.app/docs/v5/scripting/osc-dictionary-v5) and what QLab openly advertises over mDNS.
+
+[README.md](README.md) holds the full protocol findings: TXT record format and measured OSC
+behaviours. Keep it current when you learn something new about QLab.
+
+## Commands
+
+One Go module, at the repo root.
+
+```bash
+go test -race ./...                       # library tests (no QLab or network needed)
+go test ./qlab -run TestScopes -v         # single test
+go test ./osc -run '^$' -fuzz FuzzDecode -fuzztime 30s   # Decode must never panic
+go vet ./... && gofmt -l .
+
+go run ./cmd/qlabscan                     # live: browse 3s, then /version + /workspaces on each server
+go run ./cmd/qlabscan -watch              # live discovery list, prints on every change
+go run ./cmd/qlabscan -target udp://10.0.1.20               # manual address instead of Bonjour
+go run ./cmd/qlabscan -connect <workspace-id|front|all> -passcode <code> [-net udp]   # handshake + ping + /updates
+```
+
+Run `qlabscan` against real QLab instances to check any change to discovery or the connection
+code. The unit tests encode observed behaviour, but only a live run can confirm it.
+
+## Architecture
+
+Packages: `osc` (codec, no QLab knowledge) is imported by both `qlab` (discovery, handshake,
+connection management) and `qlabmsg` (QLab payloads: the `/reply` JSON envelope,
+pretty-printing). **`qlab` and `qlabmsg` must not import each other**, so an app can use either
+alone. `qlab` exports no payload types: `Request` returns the raw `osc.Message`. The handshake
+keeps its own unexported copy of the reply envelope (`handshake.go`) rather than importing
+`qlabmsg`. `internal/mdns` is used only by `qlab`. `cmd/qlabscan` is a diagnostic CLI built on the
+public API. The library must never import a GUI or app framework.
+
+### `internal/mdns/`: a browser written for this project instead of a library dependency
+
+It replaces `brutella/dnssd`, which sends only one query, never reports TXT changes, and only
+expires records while packets are arriving. The design rests on a **derive-and-diff loop**:
+`Browse` keeps a raw record `cache` (PTR, SRV, TXT, addresses). Each time a packet arrives or the
+1-second tick fires, it rebuilds a sorted `[]Instance` snapshot and calls `OnChange` only if that
+snapshot differs from the last one. Add, update and remove all fall out of that one comparison,
+so don't add separate event paths.
+
+Non-obvious rules the tests lock in:
+- **Addresses are cached by (interface index, host).** The cache-flush bit applies per
+  interface, and QLab answers on `lo0` (127.0.0.1) as well as on the LAN interface. A single
+  shared set would flap.
+- **An instance is dropped after 3 missed refreshes** (`3 × Refresh`, about 90 s by default),
+  not when its 75-minute PTR TTL runs out. This only works because our queries carry no
+  known answers, so responders always reply.
+- **`miekg/dns` gives back names and TXT strings in presentation format.** Run them through
+  `unescape()` to get raw bytes (`\032`, `\DDD`). QLab's TXT `version` is binary.
+- The socket binds `224.0.0.251:5353`, not `0.0.0.0`, so Go sets SO_REUSEPORT and can share
+  the port with mDNSResponder. If that fails, it falls back to legacy unicast. That mode stretches
+  TTLs, because unicast answers cap them at 10 s.
+- Only responses are ingested. Other hosts' queries carry known-answer lists that look like
+  answers.
+
+### `qlab/`
+
+- **`discovery.go`:** merges the `_qlab._tcp` and `_qlab._udp` registrations by (name, host)
+  into one `Server` per QLab *app*, and re-sorts the union of their addresses (`mdns.SortAddrs`):
+  each instance is sorted, but the `_tcp` record can resolve only on `lo0` while `_udp` already
+  has the LAN address, which put `fe80::1%lo0` first. Workspaces are not advertised; list them
+  with `/workspaces` over OSC. `Server.Key()` uses TXT `uid`. `Build` is QLab's
+  `CFBundleVersion`; take the display version from `/version`, or from a workspace's `version`
+  field in the `/workspaces` reply (it is the QLab version, e.g. `5.6.2`).
+- **`workspaces.go`:** `BrowseWorkspaces` is `Browse` plus each server's open workspaces, for
+  apps that show a flat workspace list. It queries a server when it appears and every `Poll`
+  (5 s) after that, because opening or closing a workspace changes no Bonjour record. Each query
+  is a short-lived `NoWorkspace` session, over TCP when advertised (no reply port needed), with at
+  most one in flight per server. It uses the same derive-and-diff idea as `internal/mdns`:
+  `onChange` fires only when the list differs, and a server appears once its first query
+  finishes.
+- **`target.go`:** `Target` is what `Open` takes, from `ParseTarget` (manual) or
+  `Server.Target` (discovered). Both are dialled the same way.
+- **`client.go`:** unexported `client`, one transport connection. Each `request` registers a
+  waiter in a FIFO keyed by the address it sent. `deliverReply` matches `"/reply"+address`,
+  falling back to the JSON `address` field. Anything that matches no waiter goes to
+  `Options.OnMessage`, called on the read goroutine. `Trace` sees every packet.
+- **`udp.go`:** `udpMux`, one socket per process on the UDP reply port, shared by every UDP
+  client and routed by source IP (`IP.Equal`: the socket is dual-stack). Clients aimed at the
+  same QLab share one `sender`, so the duplicate window spans them.
+- **`handshake.go`:** `/connect`, `/workspaces`, `/version`, `/thump`, and the error values.
+  `definite()` marks QLab's own answers, which are never retried.
+- **`session.go`:** `Open` returns a connected `Session`. One goroutine (`run`) heartbeats,
+  and on loss redials and repeats the handshake up to `Attempts` times, then ends. A Session
+  runs once, with no restart: to try again, `Open` a new one. That rules out
+  restart-after-failure bugs. `OnState` must not call `Close` (deadlock).
+
+QLab behaviours the client depends on, all found by live measurement (details in README):
+- **QLab ignores a message byte-identical to the previous one if it arrives within ~100 ms**,
+  over TCP and UDP. `Request` waits this window out, timed from the previous reply's *arrival*:
+  QLab's clock starts when it receives the message, which on Wi-Fi is well after we send it.
+  `Send` deliberately doesn't wait, so double-fired actions stay de-duplicated.
+  `TestRepeatedRequestsAllAnswered` fails if the guard is removed.
+- **UDP replies go to the fixed port 53001, from random source ports.** `/udpReplyPort` is
+  `denied` until a workspace connect succeeds, and the connect reply itself goes to 53001. So
+  UDP binds 53001 (shared via `udpMux`) and filters by source IP only. If another process holds
+  53001, `Open` fails with `ErrReplyPortBusy`. There is no ephemeral-port fallback, since QLab
+  would send the `/udpReplyPort` answer to the busy port anyway.
+- **The `/workspace/{id}/connect` reply data is `ok:<view|edit|control subset>`, `badpass` or
+  `error`.** `ok:` with an *empty* list means accepted with nothing granted: a protected
+  workspace without its passcode. That maps to `ErrNoAccess`. A bare `ok` (the documented form)
+  is accepted with unknown permissions, but never satisfies `Options.Require`.
+- **A bare `/connect` targets the front workspace** and its `/reply/connect` names it in
+  `workspace_id` (live on 5.6.3). That ID is then used for the `/workspace/{id}/thump`
+  heartbeat. Without a passcode, `/connect` takes no argument at all.
+- **QLab accepts several clients at once**: 3 TCP connections, or 3 UDP sessions sharing 53001
+  (live on 5.6.3).
+- **`/updates` is application-level.** `/workspace/{id}/updates` replies `error`.
+  `/udpKeepAlive true` is sent only after a successful UDP connect, because QLab ignores it
+  before then.
+
+`fakeQLab` in `fake_test.go` reproduces these quirks over TCP and UDP. If real QLab turns out to behave
+differently, change the fake to match it and confirm with `qlabscan` against real QLab.
+
+### macOS Local Network privacy
+
+Any macOS GUI app built on this library needs `NSLocalNetworkUsageDescription` and
+`NSBonjourServices` (`_qlab._tcp`, `_qlab._udp`) in its Info.plist. The README has the snippet.
+
+## Conventions
+
+- Pure Go, no cgo, and few dependencies. Python is fine for throwaway network probes, but keep
+  them out of the repo.
+- The exported API is public: apps outside this repo depend on it, so avoid needless breaking
+  changes.
+- Retry policy: bounded attempts, no retry on a definite rejection, terminal disconnect with a
+  cause.
+- Use made-up names, UIDs, workspace IDs and passcodes in tests and docs, never values captured
+  from a real machine.

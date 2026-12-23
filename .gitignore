@@ -1,0 +1,12 @@
+# Go
+*.test
+*.out
+/qlabscan
+
+# Agent instructions live in AGENTS.md; CLAUDE.md is a local pointer to it
+/CLAUDE.md
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store

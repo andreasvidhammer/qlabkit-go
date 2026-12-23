@@ -1,0 +1,171 @@
+package qlab
+
+import (
+	"bytes"
+	"encoding/json"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/andreasvidhammer/qlabkit-go/osc"
+)
+
+// fakeQLab answers the way QLab 5.6 was observed to: it ignores a message
+// identical to the previous one within 100ms, answers /connect with
+// "ok:<perms>", "ok:" (protected, no passcode), "badpass" or "error", and
+// over UDP sends every reply to a fixed reply port.
+type fakeQLab struct {
+	grants   map[string]string // passcode -> connect reply data
+	mute     atomic.Bool       // stop answering anything
+	connects atomic.Int32
+
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+func newFake() *fakeQLab {
+	return &fakeQLab{grants: map[string]string{
+		"1234": "ok:view|edit|control",
+		"view": "ok:view",
+	}}
+}
+
+// serveTCP listens on loopback and returns the address.
+func (f *fakeQLab) serveTCP(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close(); f.dropConns() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			f.mu.Lock()
+			f.conns = append(f.conns, conn)
+			f.mu.Unlock()
+			go f.serveConn(conn)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func (f *fakeQLab) serveConn(conn net.Conn) {
+	defer conn.Close()
+	var slip osc.SlipDecoder
+	var d dedupe
+	buf := make([]byte, 4096)
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			return
+		}
+		for _, pkt := range slip.Feed(buf[:n]) {
+			if reply := f.answer(&d, pkt); reply != nil {
+				conn.Write(osc.SlipEncode(reply))
+			}
+		}
+	}
+}
+
+// dropConns closes every TCP connection, as when QLab quits or the link dies.
+func (f *fakeQLab) dropConns() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, c := range f.conns {
+		c.Close()
+	}
+	f.conns = nil
+}
+
+// serveUDP listens on loopback and sends replies to replyPort, not to the
+// sender's port.
+func (f *fakeQLab) serveUDP(t *testing.T, replyPort int) string {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	go func() {
+		var d dedupe
+		buf := make([]byte, 4096)
+		for {
+			n, from, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if reply := f.answer(&d, buf[:n]); reply != nil {
+				conn.WriteToUDP(reply, &net.UDPAddr{IP: from.IP, Port: replyPort})
+			}
+		}
+	}()
+	return conn.LocalAddr().String()
+}
+
+type dedupe struct {
+	last []byte
+	at   time.Time
+}
+
+func (d *dedupe) drop(pkt []byte) bool {
+	dup := bytes.Equal(pkt, d.last) && time.Since(d.at) < 100*time.Millisecond
+	d.last, d.at = append([]byte(nil), pkt...), time.Now()
+	return dup
+}
+
+func (f *fakeQLab) answer(d *dedupe, pkt []byte) []byte {
+	if f.mute.Load() || d.drop(pkt) {
+		return nil
+	}
+	ms, err := osc.Decode(pkt)
+	if err != nil || len(ms) == 0 {
+		return nil
+	}
+	m := ms[0]
+	body := map[string]any{"address": m.Address, "status": "ok"}
+	switch addr := m.Address; {
+	case addr == "/version":
+		body["data"] = "5.6.2"
+	case addr == "/workspaces":
+		body["data"] = []map[string]any{
+			{"uniqueID": "WS1", "displayName": "Show", "version": "5.6.2", "port": 53000, "udpReplyPort": 53001},
+			{"uniqueID": "WS2", "displayName": "Rehearsal", "version": "5.6.2", "port": 53000, "udpReplyPort": 53001},
+		}
+	case addr == "/connect": // the front workspace
+		f.connect(m, "WS1", body)
+	case strings.HasPrefix(addr, "/workspace/") && strings.HasSuffix(addr, "/connect"):
+		switch id := strings.TrimSuffix(strings.TrimPrefix(addr, "/workspace/"), "/connect"); id {
+		case "WS1", "WS2":
+			f.connect(m, id, body)
+		default:
+			body["data"] = "error"
+		}
+	case strings.HasPrefix(addr, "/workspace/") && strings.HasSuffix(addr, "/thump"):
+		body["data"] = "thump"
+	default:
+		return nil // action messages get no reply
+	}
+	js, _ := json.Marshal(body)
+	reply, _ := osc.Encode("/reply"+m.Address, string(js))
+	return reply
+}
+
+func (f *fakeQLab) connect(m osc.Message, id string, body map[string]any) {
+	f.connects.Add(1)
+	body["workspace_id"] = id
+	switch {
+	case len(m.Args) == 0:
+		body["data"] = "ok:" // protected: nothing granted without a passcode
+	case f.grants[m.Args[0].(string)] != "":
+		body["data"] = f.grants[m.Args[0].(string)]
+	default:
+		body["data"] = "badpass"
+	}
+}
