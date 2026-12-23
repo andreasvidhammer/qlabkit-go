@@ -162,10 +162,9 @@ A live, read-only copy of one workspace over TCP. `Snapshot`s are immutable and 
     reading is what makes sure nothing is missed.
   - A property that was asked for but is missing from the reply is stored as `null`, so that it is
     seen to appear and disappear later. `/cueLists`' own properties are kept instead.
-- **`playback.go`:** polls `/runningOrPausedCues`, since the dictionary promises no message when a
-  cue starts or stops. A cue update or playhead update triggers a poll at once. A `Playing` is
-  replaced only when it no longer predicts the clock within `playSlack`, so a progress bar costs no
-  updates.
+- **`playback.go`:** polls `/runningOrPausedCues`, because QLab says nothing when a pre-wait ends. A
+  cue update or playhead update triggers a poll at once. A `Playing` is replaced only when it no
+  longer predicts the clock within `playSlack`, so a progress bar costs no updates.
 - **`diff.go`:** "moved" among siblings means not on the longest common subsequence, so moving one
   cue doesn't report the ones it passed.
 - **`save.go`:** a snapshot as JSON. Bump `Format` if its shape changes.
@@ -205,12 +204,13 @@ All found by live measurement on 5.6.2, 5.6.3 and 5.6.6. The client depends on t
 ### OSC behaviours
 
 - **QLab ignores a message byte-identical to the previous one if it arrives within ~80–100 ms**,
-  over TCP and UDP. A different message in between resets this, so `sender` remembers only the
-  last packet (confirmed again on 5.6.6: A, B, A sent back to back all get replies). `Request` waits the window out,
-  timed from the previous reply's *arrival*: QLab's clock starts when it receives the message,
-  which on Wi-Fi is well after we send it. Otherwise a repeated query hangs until its timeout.
-  `Send` deliberately doesn't wait, so double-fired actions stay de-duplicated.
-  `TestRepeatedRequestsAllAnswered` fails if the guard is removed.
+  over TCP and UDP. A different message in between resets this, so `sender` remembers only the last
+  packet (confirmed again on 5.6.6: A, B, A sent back to back all get replies). The window is per
+  TCP connection: two sending the same message together each got all their replies (5.6.6).
+  `Request` waits the window out, timed from the previous reply's *arrival*: QLab's clock starts
+  when it receives the message, which on Wi-Fi is well after we send it. Otherwise a repeated query
+  hangs until its timeout. `Send` deliberately doesn't wait, so double-fired actions stay
+  de-duplicated. `TestRepeatedRequestsAllAnswered` fails if the guard is removed.
 - **UDP replies go to the fixed port 53001, from random source ports.** `/udpReplyPort` can move
   them, but it is `denied` until a workspace connect succeeds, and both that answer and the connect
   reply go to 53001. So UDP binds 53001 (shared via `udpMux`) and filters by source IP only. If
@@ -253,12 +253,26 @@ What `model` depends on. Measured on 5.6.2 for `qlab-mcp`, except where noted.
   neither does an Audio cue's level. A moved cue gets no update; its old and new parents do.
 - Deleting a cue sends an update for every cue that targeted it. The children of a deleted group get
   none.
-- `/update/workspace/{id}/cue_id/__root__` (undocumented) means the set of cue lists changed.
+- An update may name a cue that is already gone, which then answers `error` (5.6.6).
+- `/update/workspace/{id}/cue_id/__root__` (undocumented) comes when the set of cue lists changed, but
+  also whenever a cue starts, pauses or stops (5.6.6). So `model` compares the list IDs before it reads
+  the tree again.
+- A cue that starts, pauses, resumes, stops or ends sends an update for itself and its cue list, about
+  50 ms after a start and often again 100 ms later (5.6.6, Wait cues and a timeline group). Nothing comes
+  when a pre-wait ends and the action begins. The dictionary doesn't promise any of this, so `model`
+  polls too.
+- A setter such as `/cue_id/{id}/name` gets no reply unless `/alwaysReply` is on (5.6.6).
+- Renaming an audio patch in QLab's window sends `/update/workspace/{id}/settings/audio` (undocumented).
+  Renaming it over OSC sends nothing (5.6.6). `model` reads its settings again after its own `Do` of a
+  `/settings/` message. For another client's, the app has to call `Refresh`.
+- `patchList` gives an audio patch's name with the device appended, while `/settings/audio/patchID/{id}/name`
+  sets only the part before that. Writing back what was read doubles the device (5.6.6).
 - `/runningOrPausedCues` includes cues in their pre-wait. Such a cue has `isRunning` true,
   `actionElapsed` 0 and `preWaitElapsed` below `preWait`. A paused cue has `isRunning` false.
-- Not measured yet: whether starting and stopping a cue sends an update, whether renaming a patch or
-  stage does, and what closing a workspace sends when QLab stays open. The dictionary documents
-  `/update/workspace/{id}/disconnect` for the last one.
+  `/shallow` lists a playing group's children beside the group itself (5.6.6).
+- Not measured yet: whether renaming a video stage sends an update, and what closing a workspace
+  sends when QLab stays open. The dictionary documents `/update/workspace/{id}/disconnect` for the
+  last one.
 
 `fakeQLab` in `fake_test.go` reproduces these quirks over TCP and UDP. If real QLab turns out to behave
 differently, change the fake to match it and confirm with `qlabscan` against real QLab.

@@ -59,7 +59,8 @@ type fakeQLab struct {
 	ws string
 	// settings are the replies to workspace settings, by address.
 	settings map[string]any
-	// announces makes a cue that starts, pauses or stops send an update.
+	// announces makes a cue that starts, pauses or stops send updates, for
+	// itself, the root and its list, as QLab 5.6.6 does.
 	announces bool
 
 	// hook, if set, sees every message first, and may sleep to answer late.
@@ -111,7 +112,7 @@ func (f *fakeQLab) transport(c *fakeCue, action string) (updates []string) {
 		playing = false
 	}
 	if f.announces && (playing || action == "start") {
-		updates = append(updates, cueUpdate(c.id))
+		updates = append(updates, cueUpdate(c.id), cueUpdate(rootID), cueUpdate(f.listOf(c).id))
 	}
 	if action != "start" {
 		for _, k := range c.kids {
@@ -323,6 +324,8 @@ func (f *fakeQLab) workspace(rel string, m osc.Message) (status string, data any
 		return "error", nil, false, nil
 	case rel == "/cueLists":
 		return "ok", f.summaries(f.lists, true), false, nil
+	case rel == "/cueLists/uniqueIDs/shallow":
+		return "ok", idList(f.lists), false, nil
 	case rel == "/new":
 		return f.create(m)
 	case rel == "/runningOrPausedCues/uniqueIDs/shallow":

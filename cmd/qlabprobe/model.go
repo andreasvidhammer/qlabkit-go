@@ -40,7 +40,7 @@ func follow(ctx context.Context, t qlab.Target, q qlab.Options) error {
 			fmt.Print("  playing")
 			for _, p := range u.Snapshot.Playing() {
 				c, _ := u.Snapshot.Cue(p.CueID)
-				fmt.Printf(" %s:%s:%.1f/%.1f", c.Type(), p.State, p.Elapsed.Seconds(), p.Duration.Seconds())
+				fmt.Printf(" %s:%s:%.1f/%.1f", c.Type(), p.State, p.ElapsedAt(time.Now()).Seconds(), p.Duration.Seconds())
 			}
 		}
 		fmt.Println()

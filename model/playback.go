@@ -85,8 +85,9 @@ const playSlack = 250 * time.Millisecond
 const playGap = 50 * time.Millisecond
 
 // followPlayback asks QLab what is playing every Options.Playback, and at
-// once when an update hints that it changed. It polls because the dictionary
-// promises no message for a cue that starts or stops.
+// once when an update hints that it changed. QLab 5.6.6 sends one when a cue
+// starts, pauses or stops, but the dictionary doesn't promise it, and none
+// comes when a pre-wait ends.
 func (m *Model) followPlayback(ctx context.Context) {
 	tick := time.NewTicker(m.opts.Playback)
 	defer tick.Stop()

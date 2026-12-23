@@ -526,6 +526,54 @@ func TestSettings(t *testing.T) {
 	}
 }
 
+// Another OSC client can rename a patch without QLab saying so.
+func TestUnannouncedSettings(t *testing.T) {
+	const patches = "/settings/audio/patchList"
+	f := show()
+	f.settings[patches] = "old"
+	r := setup(t, f, model.Options{Settings: []string{patches}})
+	is := func(want string) func() bool {
+		return func() bool { v, _ := model.Setting[string](r.m.Snapshot(), patches); return v == want }
+	}
+	quietly := func(v string) {
+		r.f.edit(func(f *fakeQLab) []string { f.settings[patches] = v; return nil })
+	}
+	quietly("new")
+	if err := r.m.Refresh(bg(t)); err != nil || !is("new")() || r.m.Snapshot().Status() != model.Live {
+		t.Fatal(err, r.m.Snapshot().Status())
+	}
+	quietly("newer")
+	if err := r.m.Do(bg(t), patches); err != nil { // stands in for setting one
+		t.Fatal(err)
+	}
+	eventually(t, "newer", is("newer"))
+}
+
+// QLab says __root__ for every start and stop, which must not cost a big
+// show's whole tree each time.
+func TestPlayingKeepsTree(t *testing.T) {
+	var trees atomic.Int32
+	f := show()
+	f.announces = true
+	f.hook = func(a string) {
+		if strings.HasSuffix(a, "/cueLists") {
+			trees.Add(1)
+		}
+	}
+	r := setup(t, f, model.Options{Playback: 20 * time.Millisecond})
+	before := trees.Load()
+	r.do("/cue_id/A/start")
+	eventually(t, "playing", func() bool { return len(r.m.Snapshot().Playing()) == 1 })
+	r.do("/stop")
+	eventually(t, "stopped", func() bool { return len(r.m.Snapshot().Playing()) == 0 })
+	if err := r.m.Refresh(bg(t), "A"); err != nil { // after whatever the updates asked for
+		t.Fatal(err)
+	}
+	if n := trees.Load() - before; n > 0 {
+		t.Errorf("read the tree %d times", n)
+	}
+}
+
 func TestWorkspaceClosed(t *testing.T) {
 	f := show()
 	r := setup(t, f, model.Options{})

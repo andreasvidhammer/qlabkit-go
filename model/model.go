@@ -41,7 +41,8 @@ type Options struct {
 	Settings []string // workspace settings to keep, by address, such as "/settings/audio/patchList"
 
 	// Playback is how often to ask QLab what is playing, such as every 250ms.
-	// Zero means never, and Snapshot.Playing stays empty.
+	// Starts, pauses and stops show up at once anyway, but QLab doesn't say
+	// when a pre-wait ends. Zero means never, and Snapshot.Playing stays empty.
 	Playback time.Duration
 
 	// Initial is what to start from, usually a snapshot saved earlier. Its
@@ -199,9 +200,15 @@ func (m *Model) Wait(ctx context.Context) error {
 	return m.await(ctx, done, func(w *work) { w.now, w.full = true, append(w.full, done) })
 }
 
-// Refresh reads cues again and returns once the snapshot has them. It is only
-// needed for what QLab sends no update for, such as an Audio cue's levels.
+// Refresh reads cues again and returns once the snapshot has them. Without
+// ids it reads everything again, settings included. It is only needed for what
+// QLab sends no update for: an Audio cue's levels, or an audio patch that
+// another OSC client renamed.
 func (m *Model) Refresh(ctx context.Context, ids ...string) error {
+	if len(ids) == 0 {
+		done := make(chan error, 1)
+		return m.await(ctx, done, func(w *work) { w.all, w.now, w.full = true, true, append(w.full, done) })
+	}
 	return m.wait(ctx, func(w *work) {
 		for _, id := range ids {
 			w.cue(id)
@@ -241,6 +248,9 @@ func (m *Model) Set(ctx context.Context, id, key string, args ...any) error {
 func (m *Model) Do(ctx context.Context, path string, args ...any) error {
 	_, err := m.ask(ctx, path, args...)
 	poke(m.poll)
+	if strings.HasPrefix(path, "/settings/") { // QLab doesn't announce all of these
+		m.add(func(w *work) { w.settings = true })
+	}
 	return err
 }
 
@@ -358,8 +368,8 @@ func (m *Model) onMessage(s *qlab.Session, msg osc.Message) {
 		m.add(func(w *work) { w.tree, w.settings = true, true })
 	case strings.HasPrefix(rest, "/settings"): // undocumented, so only a hint
 		m.add(func(w *work) { w.settings = true })
-	case id == "__root__": // undocumented: the set of lists changed
-		m.add(func(w *work) { w.tree = true })
+	case id == "__root__": // undocumented: the lists changed, or just something playing
+		m.add(func(w *work) { w.lists = true })
 	case isCue:
 		m.add(func(w *work) { w.cue(id) })
 		poke(m.poll)

@@ -16,6 +16,7 @@ import (
 // however many updates arrive.
 type work struct {
 	all, tree, now, settings bool
+	lists                    bool // look if there are other cue lists now
 	cues                     map[string]bool
 	heads                    map[string]string // list -> playhead
 	load                     map[string][]string
@@ -23,7 +24,7 @@ type work struct {
 }
 
 func (w *work) empty() bool {
-	return !w.all && !w.tree && !w.now && !w.settings && len(w.cues) == 0 && len(w.heads) == 0
+	return !w.all && !w.tree && !w.now && !w.settings && !w.lists && len(w.cues) == 0 && len(w.heads) == 0
 }
 
 func (w *work) cue(id string) {
@@ -150,7 +151,7 @@ func (m *Model) putBack(w work) {
 	defer m.mu.Unlock()
 	n := &m.todo
 	n.all, n.tree = n.all || w.all, n.tree || w.tree
-	n.settings = n.settings || w.settings
+	n.settings, n.lists = n.settings || w.settings, n.lists || w.lists
 	n.waiting = append(n.waiting, w.waiting...)
 	n.full = append(n.full, w.full...)
 	for id := range w.cues {
@@ -197,7 +198,7 @@ func (m *Model) batch(ctx context.Context, w work) (retry []string, err error) {
 	tree := w.all || w.tree
 	read := slices.Collect(maps.Keys(w.cues))
 	if !tree {
-		if tree, err = m.reshaped(ctx, d, read); err != nil {
+		if tree, err = m.reshaped(ctx, d, w.lists, read); err != nil {
 			return nil, err
 		}
 	}
@@ -316,8 +317,14 @@ func (m *Model) offline() {
 }
 
 // reshaped reports whether the tree has to be read again: a cue is new to us,
-// or a container's children are no longer the ones we know.
-func (m *Model) reshaped(ctx context.Context, d *draft, ids []string) (bool, error) {
+// or a container's children (or the workspace's lists) are no longer the ones
+// we know.
+func (m *Model) reshaped(ctx context.Context, d *draft, lists bool, ids []string) (bool, error) {
+	if lists {
+		if differ, err := m.differ(ctx, "/cueLists/uniqueIDs/shallow", d.lists); differ || err != nil {
+			return differ, err
+		}
+	}
 	for _, id := range ids {
 		c := d.cues[id]
 		if c == nil {
@@ -326,19 +333,21 @@ func (m *Model) reshaped(ctx context.Context, d *draft, ids []string) (bool, err
 		if t := c.Type(); t != "Group" && t != "Cue List" && t != "Cart" {
 			continue
 		}
-		var kids []struct{ UniqueID string }
-		err := m.read(ctx, &kids, "/cue_id/"+id+"/children/uniqueIDs/shallow")
-		if errors.Is(err, qlabmsg.ErrFailed) {
-			return true, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		if !slices.EqualFunc(kids, c.children, func(k struct{ UniqueID string }, id string) bool { return k.UniqueID == id }) {
-			return true, nil
+		if differ, err := m.differ(ctx, "/cue_id/"+id+"/children/uniqueIDs/shallow", c.children); differ || err != nil {
+			return differ, err
 		}
 	}
 	return false, nil
+}
+
+// differ reports whether QLab lists other cues at path than ids, or none.
+func (m *Model) differ(ctx context.Context, path string, ids []string) (bool, error) {
+	var cues []struct{ UniqueID string }
+	err := m.read(ctx, &cues, path)
+	if errors.Is(err, qlabmsg.ErrFailed) {
+		return true, nil
+	}
+	return !slices.EqualFunc(cues, ids, func(c struct{ UniqueID string }, id string) bool { return c.UniqueID == id }), err
 }
 
 // readTree replaces d's tree with QLab's, in one request, so that a cue is
