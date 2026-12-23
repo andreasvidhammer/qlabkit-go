@@ -182,6 +182,59 @@ func (d *draft) edit(id string) *Cue {
 	return c
 }
 
+// dependents lists the cues that may show something else now that ids changed,
+// which QLab doesn't always say:
+//   - what they are in: a group's duration follows its cues' pre-waits
+//   - unnamed cues that target them: "fade Rain" is named after its target
+//   - what is in a cart: a cue can move to an empty cell without changing order
+func (d *draft) dependents(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(id string) bool {
+		isNew := !seen[id]
+		seen[id] = true
+		if isNew {
+			out = append(out, id)
+		}
+		return isNew
+	}
+	unnamed := map[string][]string{} // by target
+	for id, c := range d.cues {
+		if to, _ := Get[string](*c, "cueTargetID"); to != "" && c.Name() == "" {
+			unnamed[to] = append(unnamed[to], id)
+		}
+	}
+	var named func(id string)
+	named = func(id string) {
+		for _, u := range unnamed[id] {
+			if add(u) {
+				named(u) // its own name may be the target of another's
+			}
+		}
+	}
+	for _, id := range ids {
+		c := d.cues[id]
+		if c == nil {
+			continue
+		}
+		named(id)
+		if c.Type() == "Cart" {
+			for _, k := range c.children {
+				if d.cues[k].props["cartPosition"] != nil {
+					add(k)
+				}
+			}
+		}
+		for p := d.cues[c.ParentID]; p != nil; p = d.cues[p.ParentID] {
+			add(p.ID)
+		}
+	}
+	return out
+}
+
 // batch reads what w asks for and publishes the result. It returns the cues
 // to try again: they are in the tree, but QLab wouldn't answer for them.
 func (m *Model) batch(ctx context.Context, w work) (retry []string, err error) {
@@ -224,6 +277,7 @@ func (m *Model) batch(ctx context.Context, w work) (retry []string, err error) {
 				d.edit(l).props["playheadID"], _ = json.Marshal(h)
 			}
 		}
+		read = append(read, d.dependents(read)...)
 		w.heads = nil // must not undo what is read, if there is a second round
 		m.fill = slices.DeleteFunc(m.fill, func(id string) bool { return slices.Contains(read, id) })
 		n := min(chunk, len(m.fill))

@@ -386,6 +386,9 @@ func (f *fakeQLab) listName(c *fakeCue) string {
 	if n := c.p["name"].(string); n != "" {
 		return n
 	}
+	if id, _ := c.p["cueTargetID"].(string); f.byID[id] != nil && id != c.id {
+		return strings.ToLower(c.typ()) + " " + f.listName(f.byID[id])
+	}
 	return strings.ToLower(c.typ())
 }
 
@@ -428,7 +431,17 @@ func (f *fakeQLab) value(c *fakeCue, key string) (any, bool) {
 		}
 		return max(since-pw, 0), true
 	case "currentDuration":
-		return c.p["duration"], true
+		return f.value(c, "duration")
+	case "duration":
+		if c.typ() == "Group" { // as a timeline
+			longest := 0.0
+			for _, k := range c.kids {
+				v, _ := f.value(k, "duration")
+				d, _ := v.(float64)
+				longest = max(longest, k.p["preWait"].(float64)+d)
+			}
+			return longest, true
+		}
 	}
 	v, ok := c.p[key]
 	return v, ok

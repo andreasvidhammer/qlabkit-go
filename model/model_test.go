@@ -168,7 +168,7 @@ func TestEdits(t *testing.T) {
 	r.do("/delete_id/G2")
 	eventually(t, "delete", func() bool {
 		x := r.changes()
-		return slices.Contains(x, "-A") && slices.Contains(x, "-G2") && slices.Contains(x, "F cueTargetID")
+		return slices.Contains(x, "-A") && slices.Contains(x, "-G2") && slices.Contains(x, "F cueTargetID,listName")
 	})
 	r.do("/new", "memo", "M")
 	eventually(t, "new", func() bool { return r.m.Snapshot().Len() == 5 })
@@ -524,6 +524,32 @@ func TestSettings(t *testing.T) {
 	if last := r.up[len(r.up)-1]; !slices.Equal(last.Settings, []string{patches}) || len(last.Changes) > 0 {
 		t.Fatalf("%+v", last)
 	}
+}
+
+// What one cue shows can depend on another, and QLab doesn't always say so.
+func TestDependents(t *testing.T) {
+	f := show()
+	add(f, "G2", "S", "Start", "").p["cueTargetID"] = "F" // "start fade A", whatever A is called
+	add(f, "", "C", "Cart", "")
+	add(f, "C", "X", "Memo", "").p["cartPosition"] = []int{1, 1}
+	r := setup(t, f, model.Options{Keys: append([]string{"cartPosition"}, model.DefaultKeys...)})
+	cue := func(id string) model.Cue { c, _ := r.m.Snapshot().Cue(id); return c }
+
+	r.do("/cue_id/A/name", "rain")
+	eventually(t, "names", func() bool {
+		return cue("F").DisplayName() == "fade rain" && cue("S").DisplayName() == "start fade rain"
+	})
+	was := cue("G1").Duration()
+	r.do("/cue_id/F/preWait", 30)
+	eventually(t, "duration", func() bool { return cue("G1").Duration() == was+30*time.Second })
+	r.f.edit(func(f *fakeQLab) []string {
+		f.lookup("X").p["cartPosition"] = []int{3, 3}
+		return []string{"/cue_id/C"}
+	})
+	eventually(t, "cell", func() bool {
+		at, _ := model.Get[[]int](cue("X"), "cartPosition")
+		return slices.Equal(at, []int{3, 3})
+	})
 }
 
 // Another OSC client can rename a patch without QLab saying so.
