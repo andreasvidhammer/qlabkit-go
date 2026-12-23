@@ -906,13 +906,24 @@ func TestWaitsForItsWorkspace(t *testing.T) {
 // it moves again before the reconnect.
 func TestPlayheadAfterReconnect(t *testing.T) {
 	t.Parallel()
-	r := setup(t, show(), model.Options{Debounce: 500 * time.Millisecond})
+	var trees atomic.Int32
+	f := show()
+	f.hook = func(a string) {
+		if strings.HasSuffix(a, "/cueLists") {
+			trees.Add(1)
+		}
+	}
+	r := setup(t, f, model.Options{Debounce: 500 * time.Millisecond})
+	before := trees.Load()
 	r.f.edit(func(f *fakeQLab) []string { return f.setPlayhead(f.lookup("L"), "G1") })
 	time.Sleep(50 * time.Millisecond)
 	r.f.dropConns()
 	r.f.edit(func(f *fakeQLab) []string { return f.setPlayhead(f.lookup("L"), "M") })
-	eventually(t, "offline", func() bool { return r.m.Snapshot().Status() == model.Offline })
-	eventually(t, "live", func() bool { return r.m.Snapshot().Status() == model.Live })
+	// Not by status: a quick reconnect is offline too briefly to be seen.
+	eventually(t, "reconnected", func() bool { return trees.Load() > before })
+	if err := r.m.Wait(bg(t)); err != nil {
+		t.Fatal(err)
+	}
 	if c, _ := r.m.Snapshot().Playhead("L"); c.ID != "M" {
 		t.Errorf("the playhead is at %q, not M", c.ID)
 	}
