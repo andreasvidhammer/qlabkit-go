@@ -95,7 +95,7 @@ func TestNoWorkspaceSession(t *testing.T) {
 		t.Fatalf("version %q %v", v, err)
 	}
 	ws, err := s.Workspaces(ctx(t))
-	if err != nil || len(ws) != 2 || ws[0].ID != "WS1" || ws[0].Name != "Show" {
+	if err != nil || len(ws) != 2 || ws[0].ID != "WS1" || ws[0].Name != "Show WS1" {
 		t.Fatalf("workspaces %+v %v", ws, err)
 	}
 	if g := s.Grants(); len(g) != 0 {

@@ -1,10 +1,12 @@
 package qlab
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/andreasvidhammer/qlabkit-go/osc"
@@ -20,24 +22,15 @@ var (
 	ErrReplyPortBusy      = errors.New("qlab: UDP reply port is in use by another process (use TCP)")
 	ErrNotConnected       = errors.New("qlab: not connected")
 	ErrClosed             = errors.New("qlab: connection closed")
-)
 
-// reconnectable reports whether a reconnect should try again after err. That
-// is every failure Open would retry, plus ErrNoWorkspace: a restarted QLab
-// answers before it has reopened the workspace.
-func reconnectable(err error) bool {
-	return !definite(err) || errors.Is(err, ErrNoWorkspace)
-}
+	errForgotten = errors.New("qlab: QLab no longer knows this UDP client")
+)
 
 // definite reports whether err is QLab's actual answer, which retrying will
 // not change, rather than a transport failure that it might.
 func definite(err error) bool {
-	for _, e := range []error{ErrBadPasscode, ErrNoAccess, ErrInsufficientAccess, ErrNoWorkspace, ErrDenied, ErrReplyPortBusy} {
-		if errors.Is(err, e) {
-			return true
-		}
-	}
-	return false
+	answers := []error{ErrBadPasscode, ErrNoAccess, ErrInsufficientAccess, ErrNoWorkspace, ErrDenied, ErrReplyPortBusy}
+	return slices.ContainsFunc(answers, func(e error) bool { return errors.Is(err, e) })
 }
 
 // envelope is the JSON body of a QLab /reply. The handshake keeps its own
@@ -77,13 +70,22 @@ func (c *client) call(ctx context.Context, address string, args ...any) (envelop
 	}
 }
 
-func (c *client) version(ctx context.Context) (string, error) {
-	e, err := c.call(ctx, "/version")
-	if err != nil {
-		return "", err
+// query is a call whose reply data is a T.
+func query[T any](ctx context.Context, c *client, address string, args ...any) (T, error) {
+	var data T
+	e, err := c.call(ctx, address, args...)
+	if err == nil {
+		err = json.Unmarshal(e.Data, &data)
 	}
-	var v string
-	return v, json.Unmarshal(e.Data, &v)
+	return data, err
+}
+
+func (c *client) version(ctx context.Context) (string, error) {
+	return query[string](ctx, c, "/version")
+}
+
+func (c *client) workspaces(ctx context.Context) ([]Workspace, error) {
+	return query[[]Workspace](ctx, c, "/workspaces")
 }
 
 // Workspace is one open workspace, as listed by /workspaces.
@@ -95,20 +97,6 @@ type Workspace struct {
 	UDPReplyPort int    `json:"udpReplyPort"`
 }
 
-func (c *client) workspaces(ctx context.Context) ([]Workspace, error) {
-	e, err := c.call(ctx, "/workspaces")
-	if err != nil {
-		return nil, err
-	}
-	var ws []Workspace
-	return ws, json.Unmarshal(e.Data, &ws)
-}
-
-func (c *client) thump(ctx context.Context, workspaceID string) error {
-	_, err := c.call(ctx, "/workspace/"+workspaceID+"/thump")
-	return err
-}
-
 // Access is what a workspace connection was granted.
 type Access struct {
 	View, Edit, Control bool
@@ -116,19 +104,17 @@ type Access struct {
 }
 
 func (a Access) String() string {
-	var p []string
-	for _, x := range []struct {
-		on   bool
-		name string
-	}{{a.View, "view"}, {a.Edit, "edit"}, {a.Control, "control"}} {
-		if x.on {
-			p = append(p, x.name)
-		}
+	var granted []string
+	if a.View {
+		granted = append(granted, "view")
 	}
-	if len(p) == 0 {
-		return a.Raw
+	if a.Edit {
+		granted = append(granted, "edit")
 	}
-	return strings.Join(p, "|")
+	if a.Control {
+		granted = append(granted, "control")
+	}
+	return cmp.Or(strings.Join(granted, "|"), a.Raw)
 }
 
 // covers reports whether a grants everything req asks for. A bare "ok"
@@ -141,6 +127,48 @@ func (a Access) covers(req Access) bool {
 type Grant struct {
 	WorkspaceID string
 	Access      Access
+}
+
+// handshake connects to the workspaces in scope and returns what each granted.
+func (s *Session) handshake(ctx context.Context, c *client) ([]Grant, error) {
+	ids := []string{s.opts.Scope.id} // empty for the front workspace
+	switch s.opts.Scope {
+	case NoWorkspace:
+		_, err := c.version(ctx) // UDP "dials" never fail, so prove something answers
+		return nil, err
+	case AllWorkspaces:
+		open, err := c.workspaces(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if len(open) == 0 {
+			return nil, ErrNoWorkspace
+		}
+		ids = nil
+		for _, w := range open {
+			ids = append(ids, w.ID)
+		}
+	}
+	var grants []Grant
+	for _, id := range ids {
+		g, err := c.connect(ctx, id, s.opts.Passcode)
+		if err != nil && id != "" {
+			err = fmt.Errorf("workspace %s: %w", id, err)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !g.Access.covers(s.opts.Require) {
+			return nil, fmt.Errorf("%w: workspace %s granted %q, need %s",
+				ErrInsufficientAccess, g.WorkspaceID, g.Access.Raw, s.opts.Require)
+		}
+		grants = append(grants, g)
+	}
+	if s.udp() {
+		// Opt out of QLab's 61s UDP idle disconnect; only accepted once connected.
+		return grants, c.send(ctx, "/udpKeepAlive", true)
+	}
+	return grants, nil
 }
 
 // connect authenticates to workspaceID, or to the front workspace when it is
@@ -165,11 +193,10 @@ func (c *client) connect(ctx context.Context, workspaceID, passcode string) (Gra
 		return Grant{}, err
 	}
 	var data string
-	if err := json.Unmarshal(e.Data, &data); err != nil {
+	if json.Unmarshal(e.Data, &data) != nil {
 		return Grant{}, fmt.Errorf("qlab: unexpected connect reply %s", e.Data)
 	}
-	a := Access{Raw: data}
-	status, perms, listed := strings.Cut(data, ":")
+	status, list, listed := strings.Cut(data, ":")
 	switch status {
 	case "ok":
 	case "badpass":
@@ -179,25 +206,19 @@ func (c *client) connect(ctx context.Context, workspaceID, passcode string) (Gra
 	default:
 		return Grant{}, fmt.Errorf("qlab: unexpected connect reply %q", data)
 	}
-	for _, p := range strings.Split(perms, "|") {
-		switch p {
-		case "view":
-			a.View = true
-		case "edit":
-			a.Edit = true
-		case "control":
-			a.Control = true
-		}
+	granted := strings.Split(list, "|")
+	access := Access{
+		View:    slices.Contains(granted, "view"),
+		Edit:    slices.Contains(granted, "edit"),
+		Control: slices.Contains(granted, "control"),
+		Raw:     data,
 	}
-	if listed && !a.View && !a.Edit && !a.Control {
+	if listed && !access.View && !access.Edit && !access.Control {
 		return Grant{}, ErrNoAccess
 	}
-	id := e.WorkspaceID
-	if id == "" {
-		id = workspaceID
-	}
+	id := cmp.Or(e.WorkspaceID, workspaceID)
 	if id == "" {
 		return Grant{}, errors.New("qlab: connect reply named no workspace")
 	}
-	return Grant{WorkspaceID: id, Access: a}, nil
+	return Grant{WorkspaceID: id, Access: access}, nil
 }

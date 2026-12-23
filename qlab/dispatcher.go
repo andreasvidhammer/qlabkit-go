@@ -8,11 +8,17 @@ type dispatcher struct {
 	mu      sync.Mutex
 	queue   []func()
 	running bool
+	closed  bool
 }
 
-func (d *dispatcher) post(f func()) {
+// post queues f. After the last one, everything posted is ignored.
+func (d *dispatcher) post(f func(), last bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed {
+		return
+	}
+	d.closed = last
 	d.queue = append(d.queue, f)
 	if !d.running {
 		d.running = true
@@ -21,18 +27,20 @@ func (d *dispatcher) post(f func()) {
 }
 
 func (d *dispatcher) drain() {
-	for {
-		d.mu.Lock()
-		batch := d.queue
-		d.queue = nil
-		if len(batch) == 0 {
-			d.running = false
-			d.mu.Unlock()
-			return
-		}
-		d.mu.Unlock()
-		for _, f := range batch {
-			f()
-		}
+	for f := d.next(); f != nil; f = d.next() {
+		f()
 	}
+}
+
+func (d *dispatcher) next() func() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.queue) == 0 {
+		d.running, d.queue = false, nil
+		return nil
+	}
+	f := d.queue[0]
+	d.queue[0] = nil // or the array behind the queue keeps f's message in memory
+	d.queue = d.queue[1:]
+	return f
 }

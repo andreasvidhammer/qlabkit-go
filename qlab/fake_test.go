@@ -22,6 +22,8 @@ type fakeQLab struct {
 	mute     atomic.Bool       // stop answering anything
 	closed   atomic.Bool       // no workspace is open
 	connects atomic.Int32
+	known    atomic.Bool  // has a connected client; one is enough for UDP
+	kept     atomic.Bool  // that client's /udpKeepAlive
 	accepts  atomic.Int32 // TCP connections ever
 	open     atomic.Int32 // TCP connections now
 
@@ -29,15 +31,27 @@ type fakeQLab struct {
 	// duplicates) and may return true to swallow it, or sleep to answer late.
 	intercept func(osc.Message) bool
 
-	mu    sync.Mutex
-	conns []net.Conn
+	mu         sync.Mutex
+	conns      []net.Conn
+	workspaces []Workspace
 }
 
 func newFake() *fakeQLab {
-	return &fakeQLab{grants: map[string]string{
+	f := &fakeQLab{grants: map[string]string{
 		"1234": "ok:view|edit|control",
 		"view": "ok:view",
 	}}
+	f.setWorkspaces("WS1", "WS2")
+	return f
+}
+
+func (f *fakeQLab) setWorkspaces(ids ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.workspaces = []Workspace{}
+	for _, id := range ids {
+		f.workspaces = append(f.workspaces, Workspace{ID: id, Name: "Show " + id, Version: "5.6.2", Port: 53000, UDPReplyPort: 53001})
+	}
 }
 
 // serveTCP listens on loopback and returns the address.
@@ -153,10 +167,9 @@ func (f *fakeQLab) answer(d *dedupe, pkt []byte) []byte {
 	case addr == "/version":
 		body["data"] = "5.6.2"
 	case addr == "/workspaces":
-		body["data"] = []map[string]any{
-			{"uniqueID": "WS1", "displayName": "Show", "version": "5.6.2", "port": 53000, "udpReplyPort": 53001},
-			{"uniqueID": "WS2", "displayName": "Rehearsal", "version": "5.6.2", "port": 53000, "udpReplyPort": 53001},
-		}
+		f.mu.Lock()
+		body["data"] = f.workspaces
+		f.mu.Unlock()
 	case addr == "/connect": // the front workspace
 		f.connect(m, "WS1", body)
 	case strings.HasPrefix(addr, "/workspace/") && strings.HasSuffix(addr, "/connect"):
@@ -166,6 +179,14 @@ func (f *fakeQLab) answer(d *dedupe, pkt []byte) []byte {
 		default:
 			body["data"] = "error"
 		}
+	case addr == "/udpKeepAlive" && len(m.Args) == 0:
+		body["data"] = f.kept.Load()
+	case addr == "/udpKeepAlive":
+		f.kept.Store(m.Args[0] == true && f.known.Load()) // ignored before a connect
+		return nil
+	case addr == "/disconnect":
+		f.forget()
+		return nil
 	case addr == "/echo": // not QLab's: tells which request a reply answers
 		body["data"] = m.Args
 	case strings.HasPrefix(addr, "/workspace/") && strings.HasSuffix(addr, "/thump"):
@@ -176,6 +197,13 @@ func (f *fakeQLab) answer(d *dedupe, pkt []byte) []byte {
 	js, _ := json.Marshal(body)
 	reply, _ := osc.Encode("/reply"+m.Address, string(js))
 	return reply
+}
+
+// forget drops the UDP client, as a restart or a /disconnect does. A thump
+// is still answered.
+func (f *fakeQLab) forget() {
+	f.known.Store(false)
+	f.kept.Store(false)
 }
 
 func (f *fakeQLab) connect(m osc.Message, id string, body map[string]any) {
@@ -190,6 +218,7 @@ func (f *fakeQLab) connect(m osc.Message, id string, body map[string]any) {
 		body["data"] = "ok:" // protected: nothing granted without a passcode
 	case f.grants[m.Args[0].(string)] != "":
 		body["data"] = f.grants[m.Args[0].(string)]
+		f.known.Store(true)
 	default:
 		body["data"] = "badpass"
 	}

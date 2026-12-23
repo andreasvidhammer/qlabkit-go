@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"net"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/andreasvidhammer/qlabkit-go/osc"
 )
@@ -160,6 +163,72 @@ func TestUDPHeartbeatSurvivesLostPackets(t *testing.T) {
 	within(t, 3*time.Second, "noticing the loss", func() { <-s.Done() })
 }
 
+// openUDPPair opens two sessions that QLab sees as one client.
+func openUDPPair(t *testing.T, f *fakeQLab) (a, b *Session, aStates, bStates *stateLog) {
+	port := freeUDPPort(t)
+	addr := f.serveUDP(t, port)
+	one := func() (*Session, *stateLog) {
+		states := newStateLog()
+		s := open(t, "udp", addr, Options{
+			Passcode: "1234", UDPReplyPort: port, Heartbeat: 100 * time.Millisecond, OnState: states.record,
+		})
+		states.await(t, Connected)
+		return s, states
+	}
+	a, aStates = one()
+	b, bStates = one()
+	return a, b, aStates, bStates
+}
+
+// QLab restarts so quickly that no heartbeat goes unanswered. Both sessions
+// must reconnect, not only the first to find out.
+func TestUDPNoticesQuickRestart(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	_, _, a, b := openUDPPair(t, f)
+	f.forget()
+	for _, states := range []*stateLog{a, b} {
+		states.await(t, Connecting)
+		if err := states.cause(Connecting); !errors.Is(err, errForgotten) {
+			t.Errorf("cause %v", err)
+		}
+		states.await(t, Connected)
+	}
+	eventually(t, "keep-alive on again", f.kept.Load)
+}
+
+// Closing one session disconnects the client that QLab sees behind both.
+func TestUDPSurvivesClosingTheOtherSession(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	a, _, _, b := openUDPPair(t, f)
+	a.Close()
+	b.await(t, Connecting)
+	b.await(t, Connected)
+	eventually(t, "keep-alive on again", f.kept.Load)
+}
+
+func TestUDPKeepAliveUnansweredIsNoLoss(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	var asked atomic.Int32
+	f.intercept = func(m osc.Message) bool {
+		if m.Address != "/udpKeepAlive" || len(m.Args) > 0 {
+			return false
+		}
+		asked.Add(1)
+		return true
+	}
+	port := freeUDPPort(t)
+	s := open(t, "udp", f.serveUDP(t, port), Options{
+		Passcode: "1234", UDPReplyPort: port, Heartbeat: 50 * time.Millisecond, Timeout: 200 * time.Millisecond,
+	})
+	eventually(t, "more checks than heartbeatTries", func() bool { return asked.Load() > heartbeatTries+2 })
+	if n := f.connects.Load(); n != 1 || s.State() != Connected {
+		t.Fatalf("%d connects, %s", n, s.State())
+	}
+}
+
 // Callbacks may use the Session, and get it even before Open has returned.
 func TestCallbacksCanUseTheSession(t *testing.T) {
 	t.Parallel()
@@ -258,6 +327,45 @@ func TestCloseFromCallback(t *testing.T) {
 	if !errors.Is(s.Err(), ErrClosed) {
 		t.Fatalf("err %v", s.Err())
 	}
+}
+
+func TestNoCallbackAfterTheLast(t *testing.T) {
+	var d dispatcher
+	ran := make(chan int, 3)
+	d.post(func() { ran <- 1 }, false)
+	d.post(func() { ran <- 2 }, true)
+	d.post(func() { ran <- 3 }, false)
+	if a, b := <-ran, <-ran; a != 1 || b != 2 {
+		t.Fatalf("ran %d, %d", a, b)
+	}
+	select {
+	case <-ran:
+		t.Fatal("ran one more")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// A callback that has run must not keep its message in memory, even
+// while the queue is still in use.
+func TestHandledMessagesAreFreed(t *testing.T) {
+	var d dispatcher
+	var handled []weak.Pointer[[1 << 16]byte]
+	entered, release := make(chan bool), make(chan bool)
+	d.post(func() { entered <- true; <-release }, false)
+	<-entered
+	for range 10 {
+		msg := new([1 << 16]byte)
+		handled = append(handled, weak.Make(msg))
+		d.post(func() { msg[0]++ }, false)
+	}
+	d.post(func() { entered <- true; <-release }, false) // still busy after them
+	release <- true
+	<-entered
+	defer close(release)
+	eventually(t, "handled messages freed", func() bool {
+		runtime.GC()
+		return !slices.ContainsFunc(handled, func(p weak.Pointer[[1 << 16]byte]) bool { return p.Value() != nil })
+	})
 }
 
 // A repeated Request sits out QLab's duplicate window; a /go must not.
@@ -379,9 +487,10 @@ func TestLostReplyDoesNotStealTheNext(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	s.link.Load().c.out.mu.Lock()
-	defer s.link.Load().c.out.mu.Unlock()
-	if n := len(s.link.Load().c.out.waiters); n != 0 {
+	out := s.client.Load().out
+	out.mu.Lock()
+	defer out.mu.Unlock()
+	if n := len(out.pending); n != 0 {
 		t.Fatalf("%d addresses still queued", n)
 	}
 }

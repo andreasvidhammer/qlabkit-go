@@ -18,79 +18,25 @@ const (
 
 	// lateWindow is how long the reply to an abandoned request is still
 	// expected, and lateGrace how long a reply that may be that one is held
-	// back in case the right one follows. See waiter.
+	// back in case the right one follows. See request.
 	lateWindow = 5 * time.Second
 	lateGrace  = 250 * time.Millisecond
 )
 
-// sender is the sending side of one QLab endpoint. It remembers when each
-// packet last went out, so requests can avoid QLab's duplicate window, and
-// which requests are waiting for a reply. It never holds its lock while
-// waiting, so a request sitting out the window doesn't delay a /go.
+// sender is the sending side of one QLab endpoint. It writes one packet at a
+// time, keeps requests out of QLab's duplicate window, and matches replies to
+// requests.
 type sender struct {
-	// write sends pkt, calling starting (if set) right before. Calls to
-	// starting happen in the order the packets go out.
-	write func(ctx context.Context, pkt []byte, starting func()) error
+	write   func(pkt []byte) error
+	writing chan struct{} // full while a packet is being written
 
-	mu      sync.Mutex
-	last    map[string]time.Time // packet bytes -> last sent (or answered)
-	waiters map[string][]*waiter // sent address -> requests in the order sent
+	mu       sync.Mutex            // never held while waiting
+	last     string                // the packet sent most recently,
+	lastTime time.Time             // and when it was sent or answered
+	pending  map[string][]*request // by address, in the order sent
 }
 
-func newSender(write func(context.Context, []byte, func()) error) *sender {
-	return &sender{write: write, last: map[string]time.Time{}, waiters: map[string][]*waiter{}}
-}
-
-// send writes pkt immediately. A duplicate inside QLab's window is dropped by
-// QLab, which is what a double-fired action wants.
-func (s *sender) send(ctx context.Context, pkt []byte) error {
-	s.touch(pkt)
-	return s.write(ctx, pkt, nil)
-}
-
-// sendFresh first waits out QLab's duplicate window for pkt, since a
-// swallowed request would otherwise hang until its deadline.
-func (s *sender) sendFresh(ctx context.Context, pkt []byte, starting func()) error {
-	for {
-		s.mu.Lock()
-		wait := duplicateWindow - time.Since(s.last[string(pkt)])
-		if wait <= 0 {
-			s.touchLocked(pkt) // claims the window: an identical request now waits for this one
-		}
-		s.mu.Unlock()
-		if wait <= 0 {
-			return s.write(ctx, pkt, starting)
-		}
-		select {
-		case <-time.After(wait):
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-}
-
-// touch starts pkt's window when it is sent, and again when its reply
-// arrives: QLab's window runs from when *it* received the message, which on a
-// slow link is well after we sent it.
-func (s *sender) touch(pkt []byte) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.touchLocked(pkt)
-}
-
-func (s *sender) touchLocked(pkt []byte) {
-	now := time.Now()
-	s.last[string(pkt)] = now
-	if len(s.last) > 64 {
-		for k, t := range s.last {
-			if now.Sub(t) > duplicateWindow {
-				delete(s.last, k)
-			}
-		}
-	}
-}
-
-// waiter is one request in the queue for its address.
+// request is one message waiting for its reply.
 //
 // QLab's replies carry no ID, so they are matched to requests in the order
 // sent. A request that gave up stays queued for lateWindow, because its reply
@@ -99,67 +45,117 @@ func (s *sender) touchLocked(pkt []byte) {
 // is held for the next live request, which gets the following reply if one
 // arrives within lateGrace, and the held one if not. A reply later than that
 // can still be mistaken for the next one's; nothing on the wire tells.
-type waiter struct {
-	ch      chan osc.Message // buffered; receives at most one reply
-	expires time.Time        // set once abandoned: when to stop expecting its reply
-
-	held      *osc.Message // reply that may belong to an earlier, abandoned request
-	heldUntil time.Time    // that request's expires
-	timer     *time.Timer  // ends lateGrace
+type request struct {
+	address   string
+	reply     chan osc.Message // buffered; receives at most one
+	abandoned bool
+	held      *osc.Message // may belong to an earlier, abandoned request
 }
 
-func (w *waiter) abandoned() bool { return !w.expires.IsZero() }
-
-// expect queues w for the next reply to address.
-func (s *sender) expect(address string, w *waiter) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.waiters[address] = append(s.waiters[address], w)
+func newSender(write func(pkt []byte) error) *sender {
+	return &sender{write: write, writing: make(chan struct{}, 1), pending: map[string][]*request{}}
 }
 
-// abandon gives up on w's reply. If there is one after all, delivered just
-// now or held as possibly someone else's, it is returned.
-func (s *sender) abandon(address string, w *waiter) (osc.Message, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.settleLocked(address, w)
+// send writes pkt, giving up when ctx ends; a write already started then
+// finishes by itself. With r set, it first waits out the duplicate window,
+// since a swallowed request would hang until its deadline, and queues r for
+// the reply. Without, a duplicate is QLab's to drop, which is what a
+// double-fired action wants.
+func (s *sender) send(ctx context.Context, pkt []byte, r *request) error {
+	for {
+		select {
+		case s.writing <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		wait := s.register(pkt, r)
+		if wait <= 0 {
+			break
+		}
+		<-s.writing // others may send meanwhile
+		if !sleep(ctx, wait) {
+			return ctx.Err()
+		}
+	}
+	result := make(chan error, 1)
+	go func() {
+		err := s.write(pkt)
+		<-s.writing
+		result <- err
+	}()
 	select {
-	case m := <-w.ch:
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// register records that pkt is sent now, and that r expects its reply. If r
+// has to wait for the duplicate window first, it only returns how long.
+func (s *sender) register(pkt []byte, r *request) (wait time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r != nil {
+		if wait := duplicateWindow - time.Since(s.lastTime); wait > 0 && s.last == string(pkt) {
+			return wait
+		}
+		s.pending[r.address] = append(s.pending[r.address], r)
+	}
+	s.last, s.lastTime = string(pkt), time.Now()
+	return 0
+}
+
+// answered restarts pkt's duplicate window: QLab's runs from when *it*
+// received the message, which on a slow link is well after we sent it.
+func (s *sender) answered(pkt []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.last == string(pkt) {
+		s.lastTime = time.Now()
+	}
+}
+
+// abandon gives up on r's reply. If there is one after all, delivered just
+// now or held as possibly someone else's, it is returned.
+func (s *sender) abandon(r *request) (osc.Message, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r.held != nil {
+		s.answer(r, *r.held)
+	}
+	select {
+	case m := <-r.reply:
 		return m, true
 	default:
+		r.abandoned = true
+		s.after(lateWindow, func() { s.remove(r) })
+		return osc.Message{}, false
 	}
-	// Set even if w isn't queued yet: a write already under way may still do that.
-	w.expires = time.Now().Add(lateWindow)
-	time.AfterFunc(lateWindow+time.Millisecond, func() {
+}
+
+// after runs f later, holding the lock.
+func (s *sender) after(d time.Duration, f func()) {
+	time.AfterFunc(d, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.pruneLocked(address)
+		f()
 	})
-	return osc.Message{}, false
 }
 
-// settleLocked gives w its held reply, if any. One reply is then still
-// unaccounted for, so w stays queued in place of the request it came from.
-func (s *sender) settleLocked(address string, w *waiter) {
-	if w.held == nil {
-		return
-	}
-	w.timer.Stop()
-	w.ch <- *w.held
-	w.held, w.expires = nil, w.heldUntil
-	s.pruneLocked(address)
+// answer gives r its reply. If m had been held, the abandoned request it may
+// belong to stays queued: one reply is still unaccounted for.
+func (s *sender) answer(r *request, m osc.Message) {
+	r.held = nil
+	r.reply <- m
+	s.remove(r)
 }
 
-// pruneLocked drops abandoned requests whose reply is no longer expected.
-func (s *sender) pruneLocked(address string) {
-	now := time.Now()
-	q := slices.DeleteFunc(s.waiters[address], func(w *waiter) bool {
-		return w.abandoned() && !now.Before(w.expires)
-	})
-	if len(q) == 0 {
-		delete(s.waiters, address)
-	} else {
-		s.waiters[address] = q
+func (s *sender) remove(r *request) {
+	queue := slices.DeleteFunc(s.pending[r.address], func(q *request) bool { return q == r })
+	s.pending[r.address] = queue
+	if len(queue) == 0 {
+		delete(s.pending, r.address)
 	}
 }
 
@@ -169,61 +165,54 @@ func (s *sender) pruneLocked(address string) {
 func (s *sender) offer(address string, m osc.Message) (taken bool, late []osc.Message) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pruneLocked(address)
-	q := s.waiters[address]
-	i := slices.IndexFunc(q, func(w *waiter) bool { return !w.abandoned() })
-	if len(q) == 0 {
+	queue := s.pending[address]
+	if len(queue) == 0 {
 		return false, nil
 	}
-	first := q[0]
-	if len(q) == 1 {
-		delete(s.waiters, address)
-	} else {
-		s.waiters[address] = q[1:]
+	oldest := queue[0]
+	i := slices.IndexFunc(queue, func(r *request) bool { return !r.abandoned })
+	if i < 0 { // a late reply, and nobody is waiting for another
+		s.remove(oldest)
+		return false, nil
 	}
-	if i < 0 {
-		return false, nil // a late reply, and nobody is waiting for another
+	r := queue[i]
+	if r.held != nil {
+		late = append(late, *r.held)
+		r.held = nil
+		if oldest != r { // that was its reply
+			s.remove(oldest)
+			oldest = s.pending[address][0]
+		}
 	}
-	w := q[i]
-	if w.held != nil {
-		w.timer.Stop()
-		late = append(late, *w.held)
-		w.held = nil
-	}
-	if first == w {
-		w.ch <- m
+	if oldest == r {
+		s.answer(r, m)
 		return true, late
 	}
-	w.held = &m
-	if first.expires.After(w.heldUntil) {
-		w.heldUntil = first.expires
-	}
-	w.timer = time.AfterFunc(lateGrace, func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if w.held == &m {
-			s.settleLocked(address, w)
+	r.held = &m
+	s.after(lateGrace, func() {
+		if r.held == &m { // no other reply came, so assume that it's r's
+			s.answer(r, m)
 		}
 	})
 	return true, late
 }
 
-// deliver hands a /reply message to the oldest request waiting on its
-// address at any of outs, and returns the messages that answer no pending
-// request. The OSC address mirrors what was sent ("/reply" + address); the
-// JSON "address" field is checked too in case the two ever differ.
-func deliver(outs []*sender, m osc.Message) (unclaimed []osc.Message) {
+// deliver hands a reply to the oldest request waiting on its address at any
+// of senders, and returns the messages that answer no pending request. The OSC
+// address mirrors what was sent ("/reply" + address); the JSON "address"
+// field is checked too in case the two ever differ.
+func deliver(senders []*sender, m osc.Message) (unclaimed []osc.Message) {
 	sent, ok := strings.CutPrefix(m.Address, "/reply/")
 	if !ok {
 		return []osc.Message{m}
 	}
-	keys := []string{"/" + sent}
-	if e, ok := parseEnvelope(m); ok && e.Address != keys[0] {
-		keys = append(keys, e.Address)
+	addresses := []string{"/" + sent}
+	if e, ok := parseEnvelope(m); ok && e.Address != addresses[0] {
+		addresses = append(addresses, e.Address)
 	}
-	for _, key := range keys {
-		for _, s := range outs {
-			if taken, late := s.offer(key, m); taken {
+	for _, address := range addresses {
+		for _, s := range senders {
+			if taken, late := s.offer(address, m); taken {
 				return late
 			}
 		}

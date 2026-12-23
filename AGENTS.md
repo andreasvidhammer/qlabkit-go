@@ -53,19 +53,20 @@ public API. The library must never import a GUI or app framework.
 
 It replaces `brutella/dnssd`, which sends only one query, never reports TXT changes, and only
 expires records while packets are arriving. The design rests on a **derive-and-diff loop**:
-`Browse` keeps a raw record `cache` (PTR, SRV, TXT, addresses). Each time a packet arrives or the
-1-second tick fires, it rebuilds a sorted `[]Instance` snapshot and calls `OnChange` only if that
-snapshot differs from the last one. Add, update and remove all fall out of that one comparison,
-so don't add separate event paths. The same loop lists the network interfaces every 2 s
-(`updateIfaces`: join new ones, forget addresses from lost ones) and replaces a socket that failed.
+`cache.go` keeps the raw records (PTR, SRV, TXT, addresses). Each time a packet arrives or the
+1-second tick fires, `run` (`browser.go`) derives a sorted `[]Instance` list from them and calls
+`OnChange` only if it differs from the last one. Add, update and remove all fall out of that one
+comparison, so don't add separate event paths. On every tick, `maintain` replaces a socket that
+failed, lists the network interfaces (`updateIfaces`: join new ones, forget addresses from lost
+ones) and sends the browse query when it is due.
 
 Non-obvious rules the tests lock in:
 - **Addresses are cached by (interface index, host).** The cache-flush bit applies per
   interface, and QLab answers on `lo0` (127.0.0.1) as well as on the LAN interface. A single
   shared set would flap.
 - **An instance is dropped after 3 missed refreshes** (`3 × Refresh`, about 90 s by default),
-  not when its 75-minute PTR TTL runs out. This only works because our queries carry no
-  known answers, so responders always reply.
+  not when its 75-minute PTR TTL runs out: `ingest` caps the PTR's expiry at that. This only works
+  because our queries carry no known answers, so responders always reply.
 - **`miekg/dns` gives back names and TXT strings in presentation format.** Run them through
   `unescape()` to get raw bytes (`\032`, `\DDD`). QLab's TXT `version` is binary.
 - The socket binds `224.0.0.251:5353`, not `0.0.0.0`, so Go sets SO_REUSEPORT and can share
@@ -90,35 +91,40 @@ Non-obvious rules the tests lock in:
   `CFBundleVersion`; take the display version from `/version`, or from a workspace's `version`
   field in the `/workspaces` reply (it is the QLab version, e.g. `5.6.2`).
 - **`workspaces.go`:** `BrowseWorkspaces` is `Browse` plus each server's open workspaces, for
-  apps that show a flat workspace list. It queries a server when it appears and every `Poll`
-  (5 s) after that, because opening or closing a workspace changes no Bonjour record. `lister`
-  keeps one `NoWorkspace` TCP session per server and replaces it when a query on it fails. A server
-  without TCP gets a short-lived UDP session instead, so the reply port isn't held between polls.
-  At most one query is in flight per server. It uses the same derive-and-diff idea as `internal/mdns`:
-  `onChange` fires only when the list differs, and a server appears once its first query
-  finishes.
+  apps that show a flat workspace list. `watchWorkspaces` runs one `poller` goroutine per server,
+  which asks at once and every `Poll` (5 s) after that, because opening or closing a workspace
+  changes no Bonjour record. A poller keeps one `NoWorkspace` TCP session and replaces it when a
+  query on it fails. A server without TCP gets a short-lived UDP session instead, so the reply port
+  isn't held between polls. It uses the same derive-and-diff idea as `internal/mdns`: `onChange`
+  fires only when the combined list differs, and a server appears once its first query finishes.
 - **`target.go`:** `Target` is what `Open` takes, from `ParseTarget` (manual) or
   `Server.Target` (discovered). Both are dialled the same way.
-- **`client.go`:** unexported `client`, one transport connection. TCP writes go through one writer
-  goroutine with a write deadline, so a peer that stops reading can't block `Close`, a heartbeat or
-  a `Request` past its context. Anything that matches no waiter goes to `Options.OnMessage`. `Trace`
-  sees every packet.
-- **`sender.go`:** per QLab endpoint, the duplicate window and the FIFO of pending requests by
-  address. A request is queued right before its packet is written, so queue order is send order.
-  Its lock is never held while waiting, or a repeated `Request` would delay a `/go`. `deliver`
-  matches `"/reply"+address`, falling back to the JSON `address` field. An abandoned request stays
-  queued for `lateWindow` to absorb its late reply; see the comment on `waiter` before touching this.
+- **`client.go`:** unexported `client`, one transport connection of a Session, TCP or UDP. It lives
+  until `fail`, whose first reason becomes the cause of `client.ctx`. `receive` handles an incoming
+  packet: anything that matches no request goes to `Options.OnMessage`. `Trace` sees every packet.
+- **`sender.go`:** per QLab endpoint, the only way out. One packet is written at a time (`writing`),
+  in a goroutine of its own, so a peer that stops reading can't block `Close`, a heartbeat or a
+  `Request` past its context; over TCP a write deadline then ends the client. It also holds the
+  duplicate window and the FIFO of pending requests by address. A request is queued while it holds
+  `writing`, so queue order is send order. Neither `writing` nor the lock is held while waiting out
+  the window, or a repeated `Request` would delay a `/go`. `deliver` matches `"/reply"+address`,
+  falling back to the JSON `address` field. An abandoned request stays queued for `lateWindow` to
+  absorb its late reply; see the comment on `request` before touching this.
 - **`dispatcher.go`:** the per-session callback queue. Callbacks never run on a goroutine that reads
   a socket, so they may call `Request`, and a slow one can't delay another session.
+  Nothing posted after `Disconnected` runs.
 - **`udp.go`:** `udpMux`, one socket per process on the UDP reply port, shared by every UDP
   client and routed by source IP (`IP.Equal`: the socket is dual-stack). Clients aimed at the
   same QLab share one `sender`, so the duplicate window and reply order span them.
 - **`handshake.go`:** `/connect`, `/workspaces`, `/version`, `/thump`, and the error values.
   `definite()` marks QLab's own answers, which are never retried, except `ErrNoWorkspace` while
-  reconnecting (`reconnectable()`): a restarted QLab answers before its workspace is open.
+  reconnecting (`reestablish`): a restarted QLab answers before its workspace is open.
+- **`options.go`:** `Scope`, `Options` with their defaults, and `State`.
 - **`session.go`:** `Open` returns a connected `Session`. One goroutine (`run`) heartbeats,
   and on loss redials and repeats the handshake for up to `ReconnectFor`, then ends (`Attempts`
-  is for `Open`). Over UDP, `heartbeatTries` unanswered checks in a row count as a loss. A Session
+  is for `Open`). Over UDP, `heartbeatTries` unanswered thumps in a row count as a loss, and so does
+  `/udpKeepAlive` reading false (`checkRemembered`), but not a missing answer to it. A UDP loss
+  found by the heartbeat ends every client sharing the `sender` (`failShared`), so that each redoes its setup. A Session
   runs once, with no restart: to try again, `Open` a new one. That rules out
   restart-after-failure bugs. Callbacks get the Session as an argument, because they can run
   before `Open` returns, and may call `Close`, so `Close` must never wait for them.
@@ -153,7 +159,8 @@ All found by live measurement on 5.6.2, 5.6.3 and 5.6.6. The client depends on t
 ### OSC behaviours
 
 - **QLab ignores a message byte-identical to the previous one if it arrives within ~80–100 ms**,
-  over TCP and UDP. A different message in between resets this. `Request` waits the window out,
+  over TCP and UDP. A different message in between resets this, so `sender` remembers only the
+  last packet (confirmed again on 5.6.6: A, B, A sent back to back all get replies). `Request` waits the window out,
   timed from the previous reply's *arrival*: QLab's clock starts when it receives the message,
   which on Wi-Fi is well after we send it. Otherwise a repeated query hangs until its timeout.
   `Send` deliberately doesn't wait, so double-fired actions stay de-duplicated.
@@ -175,6 +182,11 @@ All found by live measurement on 5.6.2, 5.6.3 and 5.6.6. The client depends on t
 - **UDP clients are forgotten after 61 s of silence** unless `/udpKeepAlive true` is sent. The
   handshake sends it only after a successful UDP connect, because QLab ignores it before then.
   `Close` withdraws it and sends `/disconnect`.
+- **A thump doesn't prove we are still connected.** QLab answers it for clients that never connected
+  (5.6.6, TCP and UDP). After a quick QLab restart a UDP session therefore looked alive but got no
+  updates. `/udpKeepAlive` without an argument reads back `true` only while the client is known.
+- **QLab sees all our UDP sessions as one client**, so when one says goodbye, `/udpKeepAlive` and
+  `/updates` turn off for the others too. They notice at their next heartbeat and reconnect.
 - **QLab accepts several clients at once**: 3 TCP connections, or 3 UDP sessions sharing 53001,
   each with its own heartbeat (live on 5.6.3).
 - **Replies carry no ID**, only the address they answer, so they are matched to requests in the

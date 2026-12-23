@@ -23,131 +23,142 @@ import (
 	"github.com/andreasvidhammer/qlabkit-go/qlabmsg"
 )
 
+var (
+	wait     = flag.Duration("t", 3*time.Second, "how long to browse before querying")
+	network  = flag.String("net", "tcp", "OSC transport for discovered servers: tcp or udp")
+	target   = flag.String("target", "", "query this address instead of browsing, e.g. udp://10.0.1.20:53000")
+	watch    = flag.Bool("watch", false, "keep browsing and print changes")
+	connect  = flag.String("connect", "", `workspace ID to /connect to, or "front" or "all"`)
+	passcode = flag.String("passcode", "", "passcode for -connect")
+	debug    = flag.Bool("debug", false, "log mDNS and connection internals")
+
+	logger *slog.Logger // nil without -debug
+)
+
 func main() {
-	wait := flag.Duration("t", 3*time.Second, "how long to browse before querying")
-	network := flag.String("net", "tcp", "OSC transport for discovered servers: tcp or udp")
-	target := flag.String("target", "", "query this address instead of browsing, e.g. udp://10.0.1.20:53000")
-	watch := flag.Bool("watch", false, "keep browsing and print changes")
-	connect := flag.String("connect", "", `workspace ID to /connect to, or "front" or "all"`)
-	passcode := flag.String("passcode", "", "passcode for -connect")
-	debug := flag.Bool("debug", false, "log mDNS and connection internals")
 	flag.Parse()
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-
-	var logger *slog.Logger
 	if *debug {
 		logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
 
-	if *target != "" {
-		t, err := qlab.ParseTarget(*target)
-		if err != nil {
-			log.Fatal(err)
+	var err error
+	switch {
+	case *target != "":
+		var t qlab.Target
+		if t, err = qlab.ParseTarget(*target); err == nil {
+			fmt.Println(t)
+			report(query(ctx, t))
 		}
-		fmt.Println(t)
-		query(ctx, t, *connect, *passcode, logger)
-		return
-	}
-
-	if *watch {
-		err := qlab.BrowseWith(ctx, qlab.BrowseOptions{Logger: logger}, func(ss []qlab.Server) {
+	case *watch:
+		err = qlab.BrowseWith(ctx, qlab.BrowseOptions{Logger: logger}, func(ss []qlab.Server) {
 			fmt.Printf("--- %s: %d server(s)\n", time.Now().Format("15:04:05"), len(ss))
 			for _, s := range ss {
 				printServer(s)
 			}
 		})
-		if err != nil && ctx.Err() == nil {
-			log.Fatal(err)
+		if ctx.Err() != nil {
+			return // interrupted
 		}
-		return
+	default:
+		err = scan(ctx)
 	}
-
-	servers, err := qlab.Discover(ctx, *wait)
 	if err != nil {
 		log.Fatal(err)
 	}
+}
+
+func scan(ctx context.Context) error {
+	servers, err := qlab.Discover(ctx, *wait)
+	if err != nil {
+		return err
+	}
 	if len(servers) == 0 {
 		fmt.Println("no QLab instances found")
-		return
 	}
 	for _, s := range servers {
 		printServer(s)
-		query(ctx, s.Target(*network), *connect, *passcode, logger)
+		report(query(ctx, s.Target(*network)))
 		fmt.Println()
 	}
+	return nil
 }
 
 func printServer(s qlab.Server) {
-	addrs := make([]string, len(s.Addrs))
-	for i, a := range s.Addrs {
-		addrs[i] = a.String()
-	}
+	addrs := strings.Join(strings.Fields(strings.Trim(fmt.Sprint(s.Addrs), "[]")), ", ")
 	fmt.Printf("%s\n  host  %s  [%s]\n  ports tcp=%d udp=%d\n  uid   %s  build %d\n",
-		s.Name, s.Host, strings.Join(addrs, ", "), s.TCPPort, s.UDPPort, s.UID, s.Build)
+		s.Name, s.Host, addrs, s.TCPPort, s.UDPPort, s.UID, s.Build)
+}
+
+// report prints what stopped a query, if anything did.
+func report(err error) {
+	if err != nil {
+		fmt.Println(" ", err)
+	}
 }
 
 // query lists the workspaces over a NoWorkspace session, then, with
 // -connect, opens a second session that runs the handshake.
-func query(ctx context.Context, t qlab.Target, connect, passcode string, logger *slog.Logger) {
-	qctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+func query(ctx context.Context, t qlab.Target) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	s, err := qlab.Open(qctx, t, qlab.Options{Scope: qlab.NoWorkspace, Logger: logger})
+	s, err := qlab.Open(ctx, t, qlab.Options{Scope: qlab.NoWorkspace, Logger: logger})
 	if err != nil {
-		fmt.Println("  open:", err)
-		return
+		return fmt.Errorf("open: %w", err)
 	}
-	v, err := s.Version(qctx)
+	defer s.Close()
+	version, err := s.Version(ctx)
 	if err != nil {
-		fmt.Println("  /version:", err)
+		return fmt.Errorf("/version: %w", err)
 	}
-	fmt.Printf("  osc   %s via %s, QLab %s\n", t.Network, s.RemoteAddr(), v)
-	ws, err := s.Workspaces(qctx)
-	s.Close()
+	fmt.Printf("  osc   %s via %s, QLab %s\n", t.Network, s.RemoteAddr(), version)
+	workspaces, err := s.Workspaces(ctx)
 	if err != nil {
-		fmt.Println("  /workspaces:", err)
-		return
+		return fmt.Errorf("/workspaces: %w", err)
 	}
-	for _, w := range ws {
+	for _, w := range workspaces {
 		fmt.Printf("  workspace %q  id=%s\n", w.Name, w.ID)
 	}
-	if connect == "" {
-		return
-	}
 
-	scope := qlab.WorkspaceID(connect)
-	switch connect {
+	switch *connect {
+	case "":
+		return nil
 	case "front":
-		scope = qlab.FrontWorkspace
+		return handshake(ctx, t, qlab.FrontWorkspace)
 	case "all":
-		scope = qlab.AllWorkspaces
+		return handshake(ctx, t, qlab.AllWorkspaces)
+	default:
+		return handshake(ctx, t, qlab.WorkspaceID(*connect))
 	}
-	s, err = qlab.Open(qctx, t, qlab.Options{Scope: scope, Passcode: passcode, Logger: logger})
+}
+
+func handshake(ctx context.Context, t qlab.Target, scope qlab.Scope) error {
+	s, err := qlab.Open(ctx, t, qlab.Options{Scope: scope, Passcode: *passcode, Logger: logger})
 	if err != nil {
-		fmt.Printf("  connect %s: %v\n", scope, err)
-		return
+		return fmt.Errorf("connect %s: %w", scope, err)
 	}
 	defer s.Close()
 	for _, g := range s.Grants() {
 		fmt.Printf("  connected to %s: %s\n", g.WorkspaceID, g.Access)
 	}
-	if rtt, err := s.Ping(qctx); err != nil {
-		fmt.Println("  ping:", err)
-	} else {
-		fmt.Println("  ping", rtt.Round(time.Millisecond))
+	rtt, err := s.Ping(ctx)
+	if err != nil {
+		return fmt.Errorf("ping: %w", err)
 	}
+	fmt.Println("  ping", rtt.Round(time.Millisecond))
+
 	// Subscribing is the app's business, not the library's; shown here as a
 	// live check that /updates is application-level.
 	s.Send("/updates", true)
-	m, err := s.Request(qctx, "/updates")
+	m, err := s.Request(ctx, "/updates")
 	if err != nil {
-		fmt.Println("  /updates:", err)
-		return
+		return fmt.Errorf("/updates: %w", err)
 	}
-	if r, err := qlabmsg.ParseReply(m); err != nil {
-		fmt.Println("  /updates:", err)
-	} else {
-		fmt.Printf("  updates subscribed: %s %s\n", r.Status, r.Data)
+	r, err := qlabmsg.ParseReply(m)
+	if err != nil {
+		return fmt.Errorf("/updates: %w", err)
 	}
+	fmt.Printf("  updates subscribed: %s %s\n", r.Status, r.Data)
+	return nil
 }

@@ -5,13 +5,14 @@
 package qlab
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
-	"sort"
+	"slices"
 	"strconv"
 	"time"
 
@@ -44,14 +45,10 @@ type Server struct {
 // the port, since one QLab app advertises every port it listens on under the
 // same uid.
 func (s Server) Key() string {
-	if s.UID != "" {
-		port := s.TCPPort
-		if port == 0 {
-			port = s.UDPPort
-		}
-		return s.UID + ":" + strconv.Itoa(port)
+	if s.UID == "" {
+		return s.Name + "|" + s.Host
 	}
-	return s.Name + "|" + s.Host
+	return s.UID + ":" + strconv.Itoa(cmp.Or(s.TCPPort, s.UDPPort))
 }
 
 // Endpoints lists dialable "ip:port" addresses for network "tcp" or "udp",
@@ -64,9 +61,9 @@ func (s Server) Endpoints(network string) []string {
 	if port == 0 {
 		return nil
 	}
-	out := make([]string, len(s.Addrs))
-	for i, a := range s.Addrs {
-		out[i] = net.JoinHostPort(a.String(), strconv.Itoa(port))
+	out := []string{}
+	for _, a := range s.Addrs {
+		out = append(out, net.JoinHostPort(a.String(), strconv.Itoa(port)))
 	}
 	return out
 }
@@ -121,62 +118,34 @@ func Discover(ctx context.Context, wait time.Duration) ([]Server, error) {
 
 // merge folds the _tcp and _udp registrations of each app into one Server.
 func merge(insts []mdns.Instance) []Server {
-	byKey := map[string]*Server{}
-	var order []string
+	servers := []Server{}
 	for _, in := range insts {
-		k := in.Name + "|" + in.Host
-		s, ok := byKey[k]
-		if !ok {
-			s = &Server{Name: in.Name, Host: in.Host}
-			byKey[k] = s
-			order = append(order, k)
+		i := slices.IndexFunc(servers, func(s Server) bool { return s.Name == in.Name && s.Host == in.Host })
+		if i < 0 {
+			i = len(servers)
+			servers = append(servers, Server{Name: in.Name, Host: in.Host})
 		}
-		switch in.Service {
-		case ServiceTCP:
+		s := &servers[i]
+		if in.Service == ServiceTCP {
 			s.TCPPort = in.Port
-		case ServiceUDP:
+		} else {
 			s.UDPPort = in.Port
 		}
-		s.Addrs = unionAddrs(s.Addrs, in.Addrs)
-		mdns.SortAddrs(s.Addrs) // each instance is sorted, but not their union
-		if uid := string(in.Text["uid"]); uid != "" {
-			s.UID = uid
-		}
-		if b, ok := parseBuild(in.Text["version"]); ok {
-			s.Build = b
-		}
+		s.Addrs = mdns.SortAddrs(append(s.Addrs, in.Addrs...))
+		s.UID = cmp.Or(string(in.Text["uid"]), s.UID)
+		s.Build = cmp.Or(parseBuild(in.Text["version"]), s.Build)
 	}
-	out := make([]Server, 0, len(order))
-	for _, k := range order {
-		out = append(out, *byKey[k])
-	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
+	slices.SortStableFunc(servers, func(a, b Server) int { return cmp.Compare(a.Name, b.Name) })
+	return servers
 }
 
 // parseBuild decodes the TXT "version" value: QLab sends 8 raw bytes, a
 // little-endian integer equal to the app's CFBundleVersion. A textual value
-// is accepted too in case that ever changes.
-func parseBuild(v []byte) (uint64, bool) {
+// is accepted too in case that ever changes. It is 0 if there is none.
+func parseBuild(v []byte) uint64 {
 	if len(v) == 8 {
-		return binary.LittleEndian.Uint64(v), true
+		return binary.LittleEndian.Uint64(v)
 	}
-	if n, err := strconv.ParseUint(string(v), 10, 64); err == nil {
-		return n, true
-	}
-	return 0, false
-}
-
-func unionAddrs(a, b []netip.Addr) []netip.Addr {
-	seen := map[netip.Addr]bool{}
-	for _, x := range a {
-		seen[x] = true
-	}
-	for _, x := range b {
-		if !seen[x] {
-			seen[x] = true
-			a = append(a, x)
-		}
-	}
-	return a
+	n, _ := strconv.ParseUint(string(v), 10, 64)
+	return n
 }
