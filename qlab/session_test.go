@@ -272,6 +272,62 @@ func TestReconnectAfterDrop(t *testing.T) {
 	}
 }
 
+// The front workspace is chosen once: after a reconnect the app must not find
+// itself in another show.
+func TestReconnectKeepsFrontWorkspace(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	states := newStateLog()
+	s := open(t, "tcp", f.serveTCP(t), Options{Passcode: "1234", OnState: states.record})
+	states.await(t, Connected)
+	f.other.Store(true)
+	f.dropConns()
+	states.await(t, Connecting)
+	states.await(t, Connected)
+	if g := s.Grants(); len(g) != 1 || g[0].WorkspaceID != "WS1" {
+		t.Fatalf("reconnected to %v", g)
+	}
+	if g := open(t, "tcp", s.target.Addrs[0], Options{Passcode: "1234"}).Grants(); g[0].WorkspaceID != "WS2" {
+		t.Fatalf("a new session got %v, not the front workspace", g)
+	}
+}
+
+// QLab says that a workspace is closing, but keeps the connection.
+func TestWorkspaceClosing(t *testing.T) {
+	t.Parallel()
+	for _, network := range []string{"tcp", "udp"} {
+		t.Run(network, func(t *testing.T) {
+			f := newFake()
+			states := newStateLog()
+			o := Options{Passcode: "1234", OnState: states.record, ReconnectFor: 10 * time.Second}
+			addr := ""
+			if network == "tcp" {
+				addr = f.serveTCP(t)
+			} else {
+				o.UDPReplyPort = freeUDPPort(t)
+				addr = f.serveUDP(t, o.UDPReplyPort)
+			}
+			s := open(t, network, addr, o)
+			states.await(t, Connected)
+			c := s.client.Load()
+			say := func(id string) {
+				pkt, _ := osc.Encode("/update/workspace/" + id + "/disconnect")
+				receive([]*client{c}, pkt)
+			}
+			say("WS2") // not ours
+			if s.State() != Connected || s.client.Load() != c {
+				t.Fatal("reconnected for another workspace")
+			}
+			say("WS1")
+			states.await(t, Connecting)
+			if !errors.Is(states.cause(Connecting), ErrNoWorkspace) {
+				t.Error("cause", states.cause(Connecting))
+			}
+			states.await(t, Connected)
+		})
+	}
+}
+
 func TestHeartbeatLossEndsSession(t *testing.T) {
 	t.Parallel()
 	f := newFake()

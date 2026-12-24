@@ -27,6 +27,8 @@ type Session struct {
 	log       *slog.Logger
 	callbacks dispatcher
 
+	front string // the workspace FrontWorkspace turned out to be, once connected
+
 	client atomic.Pointer[client] // nil while reconnecting
 	state  atomic.Int32
 
@@ -125,6 +127,9 @@ func (s *Session) reestablish(cause error) (*client, error) {
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, s.opts.ReconnectFor)
 	defer cancel()
+	if errors.Is(cause, ErrNoWorkspace) && !sleep(ctx, retryDelay) { // still closing
+		return nil, cause
+	}
 	for delay := retryDelay; ; delay = min(2*delay, maxRetryDelay) {
 		c, err := s.round(ctx)
 		if err == nil {
@@ -183,6 +188,9 @@ func (s *Session) attempt(ctx context.Context, addr string) (*client, error) {
 	if c.grants, err = s.handshake(ctx, c); err != nil {
 		c.close()
 		return nil, err
+	}
+	if s.opts.Scope == FrontWorkspace {
+		s.front = c.grants[0].WorkspaceID
 	}
 	return c, nil
 }

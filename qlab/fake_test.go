@@ -20,6 +20,7 @@ import (
 type fakeQLab struct {
 	grants   map[string]string // passcode -> connect reply data
 	mute     atomic.Bool       // stop answering anything
+	other    atomic.Bool       // WS2 is in front, not WS1
 	closed   atomic.Bool       // no workspace is open
 	connects atomic.Int32
 	known    atomic.Bool  // has a connected client; one is enough for UDP
@@ -171,7 +172,11 @@ func (f *fakeQLab) answer(d *dedupe, pkt []byte) []byte {
 		body["data"] = f.workspaces
 		f.mu.Unlock()
 	case addr == "/connect": // the front workspace
-		f.connect(m, "WS1", body)
+		front := "WS1"
+		if f.other.Load() {
+			front = "WS2"
+		}
+		f.connect(m, front, body)
 	case strings.HasPrefix(addr, "/workspace/") && strings.HasSuffix(addr, "/connect"):
 		switch id := strings.TrimSuffix(strings.TrimPrefix(addr, "/workspace/"), "/connect"); id {
 		case "WS1", "WS2":
