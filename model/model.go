@@ -29,10 +29,6 @@ var DefaultKeys = []string{"notes", "preWait", "postWait", "duration", "continue
 // treeKeys come with /cueLists, so every cue always has them.
 var treeKeys = []string{"type", "number", "name", "listName", "colorName", "colorName/live", "flagged", "armed"}
 
-// ErrWorkspaceClosed is why a Model can end, besides the reasons a
-// qlab.Session has.
-var ErrWorkspaceClosed = errors.New("model: the workspace was closed in QLab")
-
 // Options configures Open. The zero value is fine.
 type Options struct {
 	Keys     []string // loaded for every cue; nil means DefaultKeys, empty only what the cue list shows
@@ -66,11 +62,10 @@ type Model struct {
 	opts Options
 
 	snap  atomic.Pointer[Snapshot]
-	why   atomic.Pointer[error] // set if the Model ended the session itself
-	wake  chan struct{}         // something to do
-	poll  chan struct{}         // something may have started or stopped
-	ready chan struct{}         // closed once sess and ws are set
-	first chan struct{}         // closed once the first connection has subscribed
+	wake  chan struct{} // something to do
+	poll  chan struct{} // something may have started or stopped
+	ready chan struct{} // closed once sess and ws are set
+	first chan struct{} // closed once the first connection has subscribed
 
 	// Owned by run.
 	extra map[string][]string // properties added by Load, by cue
@@ -92,8 +87,9 @@ type Model struct {
 // sends with Session.Send arrive in qlab.Options.OnMessage. A callback in
 // those options that blocks also holds up the Model.
 //
-// ctx bounds only the opening. The Model lives until Close, until the
-// workspace is closed, or until the session gives up reconnecting.
+// ctx bounds only the opening. The Model lives until Close, or until the
+// session gives up reconnecting. While the workspace is closed or QLab is
+// restarting, it is Offline: raise qlab.Options.ReconnectFor to wait longer.
 func Open(ctx context.Context, t qlab.Target, q qlab.Options, o Options) (*Model, error) {
 	if t.Network != "tcp" {
 		return nil, errors.New("model: needs TCP: a cue list can be too big for UDP")
@@ -176,21 +172,8 @@ func (m *Model) Close() error { return m.sess.Close() }
 // Done is closed when the Model has ended.
 func (m *Model) Done() <-chan struct{} { return m.sess.Done() }
 
-// Err is nil while the Model lives, then why it ended: ErrWorkspaceClosed, or
-// what qlab.Session.Err says.
-func (m *Model) Err() error {
-	err := m.sess.Err()
-	if why := m.why.Load(); why != nil && errors.Is(err, qlab.ErrClosed) {
-		return *why
-	}
-	return err
-}
-
-// end closes the session for a reason of the Model's own.
-func (m *Model) end(why error) {
-	m.why.CompareAndSwap(nil, &why)
-	go m.sess.Close()
-}
+// Err is nil while the Model lives, then why it ended: see qlab.Session.Err.
+func (m *Model) Err() error { return m.sess.Err() }
 
 // Wait returns once the snapshot is Live: everything asked for has been read.
 func (m *Model) Wait(ctx context.Context) error {
@@ -369,8 +352,6 @@ func (m *Model) onMessage(s *qlab.Session, msg osc.Message) {
 	id, isCue := strings.CutPrefix(rest, "/cue_id/")
 	list, isHead := strings.CutPrefix(rest, "/cueList/")
 	switch {
-	case rest == "/disconnect":
-		m.end(ErrWorkspaceClosed)
 	case rest == "":
 		m.add(func(w *work) { w.tree, w.settings = true, true })
 	case strings.HasPrefix(rest, "/settings"): // undocumented, so only a hint

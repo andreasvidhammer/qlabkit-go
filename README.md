@@ -78,7 +78,7 @@ for u := range m.Updates(ctx, nil) { // the whole show first, then every change
 	}
 	for _, c := range u.Changes { ... } // which cues were added, deleted, moved or edited
 }
-err = m.Err() // the workspace was closed, or the connection is gone for good
+err = m.Err() // the connection is gone for good
 ```
 
 Loops like that can run side by side, one per window, and any goroutine may also do this meanwhile:
@@ -102,8 +102,9 @@ complete remote in the terminal.
 - If the connection is lost, the session reconnects by itself for up to
   2 minutes (`ReconnectFor`), enough for a QLab restart. If that fails, `Done()`
   closes and `Err()` says why. To try again, `Open` a new session.
-- `FrontWorkspace` picks the workspace once. Reconnecting goes back to the same
-  one, even if another is in front by then.
+- `FrontWorkspace` leaves the choice to QLab. With several workspaces open on one
+  port, QLab 5.6.6 picks the one opened first, not the one in front, so use
+  `WorkspaceID` then. Reconnecting always goes back to the same workspace.
 - A wrong passcode is never retried.
 - Callbacks run one at a time, away from the network code. They may block, and
   may call `Request` or `Close`.

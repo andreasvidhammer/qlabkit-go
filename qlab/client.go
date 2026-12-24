@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/andreasvidhammer/qlabkit-go/osc"
@@ -120,7 +121,27 @@ func receive(clients []*client, pkt []byte) {
 		for _, m := range deliver(senders, msg) {
 			for _, c := range clients {
 				c.session.onMessage(m)
+				c.checkClosed(m)
 			}
+		}
+	}
+}
+
+// checkClosed ends c if m says that a workspace it is connected to is closing.
+// QLab tells subscribers of /updates, and may keep the connection open. If the
+// workspace were opened again before the next heartbeat, nothing else would
+// tell that it no longer knows us.
+func (c *client) checkClosed(m osc.Message) {
+	id, ok := strings.CutPrefix(m.Address, "/update/workspace/")
+	if !ok || c.session.client.Load() != c {
+		return
+	}
+	if id, ok = strings.CutSuffix(id, "/disconnect"); !ok {
+		return
+	}
+	for _, g := range c.grants {
+		if g.WorkspaceID == id {
+			c.fail(fmt.Errorf("workspace %s was closed: %w", id, ErrNoWorkspace))
 		}
 	}
 }

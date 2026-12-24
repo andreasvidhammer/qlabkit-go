@@ -15,9 +15,11 @@ type Scope struct {
 }
 
 var (
-	// FrontWorkspace sends a bare /connect, which QLab applies to its front
-	// workspace. It is the zero Scope. A Session stays with the workspace it
-	// got: it reconnects to that one, whichever is in front by then.
+	// FrontWorkspace sends a bare /connect, which leaves the choice to QLab. It
+	// is the zero Scope. If several workspaces are open on the port, QLab 5.6.6
+	// picks the one that has been open longest, not the one in front: use
+	// WorkspaceID then. A Session stays with the workspace it got, and
+	// reconnects to that one.
 	FrontWorkspace = Scope{}
 	// AllWorkspaces connects to every workspace /workspaces lists, with the
 	// same passcode. Every one must succeed.
@@ -62,7 +64,9 @@ type Options struct {
 	// ReconnectFor is how long to keep trying after a connection is lost
 	// (default 2m, enough for a QLab restart; negative ends the session on the
 	// first loss). QLab's own rejections end it early, except
-	// ErrNoWorkspace: a restarted QLab may not have reopened it yet.
+	// ErrNoWorkspace: a restarted QLab may not have reopened it yet. A session
+	// that subscribed to /updates also reconnects when QLab says that its
+	// workspace was closed.
 	ReconnectFor time.Duration
 
 	UDPReplyPort int // where QLab sends UDP replies (default 53001)

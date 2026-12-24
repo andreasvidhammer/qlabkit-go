@@ -127,6 +127,9 @@ func (s *Session) reestablish(cause error) (*client, error) {
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, s.opts.ReconnectFor)
 	defer cancel()
+	if errors.Is(cause, ErrNoWorkspace) && !sleep(ctx, retryDelay) { // still closing
+		return nil, cause
+	}
 	for delay := retryDelay; ; delay = min(2*delay, maxRetryDelay) {
 		c, err := s.round(ctx)
 		if err == nil {

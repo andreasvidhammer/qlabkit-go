@@ -600,21 +600,19 @@ func TestPlayingKeepsTree(t *testing.T) {
 	}
 }
 
-func TestWorkspaceClosed(t *testing.T) {
+// Closing the workspace, or QLab itself, must not end the Model: it goes on
+// when the workspace is open again.
+func TestWorkspaceReopened(t *testing.T) {
+	t.Parallel()
 	f := show()
 	r := setup(t, f, model.Options{})
-	if r.m.Err() != nil {
-		t.Fatal(r.m.Err())
-	}
 	f.edit(func(*fakeQLab) []string { return []string{"/disconnect"} })
-	select {
-	case <-r.m.Done():
-	case <-time.After(3 * time.Second):
-		t.Fatal("still open")
-	}
-	if !errors.Is(r.m.Err(), model.ErrWorkspaceClosed) {
-		t.Fatal(r.m.Err())
-	}
+	eventually(t, "offline", func() bool { return r.m.Snapshot().Status() == model.Offline })
+	f.edit(func(f *fakeQLab) []string { f.lookup("M").p["name"] = "edited meanwhile"; return nil })
+	eventually(t, "live", func() bool {
+		c, _ := r.m.Snapshot().Cue("M")
+		return r.m.Snapshot().Status() == model.Live && c.Name() == "edited meanwhile"
+	})
 }
 
 func TestUpdatesLoop(t *testing.T) {

@@ -132,6 +132,9 @@ Non-obvious rules the tests lock in:
   `definite()` marks QLab's own answers, which are never retried, except `ErrNoWorkspace` while
   reconnecting (`reestablish`): a restarted QLab answers before its workspace is open. A
   `FrontWorkspace` session reconnects to the workspace it first got (`Session.front`), by ID.
+- **A closing workspace ends the client** (`checkClosed`), if the app has subscribed to `/updates`, so that
+  the session reconnects and redoes its setup. Waiting for a heartbeat isn't enough: if the workspace is
+  open again by then, a thump looks fine.
 - **`options.go`:** `Scope`, `Options` with their defaults, and `State`.
 - **`session.go`:** `Open` returns a connected `Session`. One goroutine (`run`) heartbeats,
   and on loss redials and repeats the handshake for up to `ReconnectFor`, then ends (`Attempts`
@@ -226,9 +229,11 @@ All found by live measurement on 5.6.2, 5.6.3 and 5.6.6. The client depends on t
   workspace without its passcode. That maps to `ErrNoAccess`, and later messages get `denied`. A
   bare `ok` (the documented form) is accepted with unknown permissions, but never satisfies
   `Options.Require`.
-- **A bare `/connect` targets the front workspace** and its `/reply/connect` names it in
-  `workspace_id`. That ID is then used for the `/workspace/{id}/thump` heartbeat. Without a
-  passcode, `/connect` takes no argument at all: `/connect ""` is a different message on the wire.
+- **A bare `/connect` leaves the choice of workspace to QLab.** With two open on one port, 5.6.6
+  picks the first in the `/workspaces` list, which is the one opened first, and not the one in
+  front. Its `/reply/connect` names it in `workspace_id`. That ID is then used for the
+  `/workspace/{id}/thump` heartbeat. Without a passcode, `/connect` takes no argument at all:
+  `/connect ""` is a different message on the wire.
 - **`/updates` is application-level.** `/workspace/{id}/updates` replies `error`.
 - **UDP clients are forgotten after 61 s of silence** unless `/udpKeepAlive true` is sent. The
   handshake sends it only after a successful UDP connect, because QLab ignores it before then.
@@ -262,22 +267,32 @@ What `model` depends on. Measured on 5.6.2 for `qlab-mcp`, except where noted.
 - `/update/workspace/{id}/cue_id/__root__` (undocumented) comes when the set of cue lists changed, but
   also whenever a cue starts, pauses or stops (5.6.6). So `model` compares the list IDs before it reads
   the tree again.
-- A cue that starts, pauses, resumes, stops or ends sends an update for itself and its cue list, about
-  50 ms after a start and often again 100 ms later (5.6.6, Wait cues and a timeline group). Nothing comes
-  when a pre-wait ends and the action begins. The dictionary doesn't promise any of this, so `model`
-  polls too.
+- A cue that starts, pauses, resumes, stops or ends sends an update for itself and its cue list,
+  about 50 ms after a start and often again 100 ms later (5.6.6, Wait cues and a timeline group).
+  Nothing comes when a pre-wait ends and the action begins. The dictionary doesn't promise any of
+  this, so `model` polls too.
 - A setter such as `/cue_id/{id}/name` gets no reply unless `/alwaysReply` is on (5.6.6).
 - Renaming an audio patch in QLab's window sends `/update/workspace/{id}/settings/audio` (undocumented).
   Renaming it over OSC sends nothing (5.6.6). `model` reads its settings again after its own `Do` of a
   `/settings/` message. For another client's, the app has to call `Refresh`.
-- `patchList` gives an audio patch's name with the device appended, while `/settings/audio/patchID/{id}/name`
-  sets only the part before that. Writing back what was read doubles the device (5.6.6).
+- `patchList` gives an audio patch's name with the device appended, while
+  `/settings/audio/patchID/{id}/name` sets only the part before that. Writing back what was read
+  doubles the device (5.6.6).
 - `/runningOrPausedCues` includes cues in their pre-wait. Such a cue has `isRunning` true,
   `actionElapsed` 0 and `preWaitElapsed` below `preWait`. A paused cue has `isRunning` false.
   `/shallow` lists a playing group's children beside the group itself (5.6.6).
-- Not measured yet: whether renaming a video stage sends an update, and what closing a workspace
-  sends when QLab stays open. The dictionary documents `/update/workspace/{id}/disconnect` for the
-  last one.
+- **Closing a workspace or quitting QLab sends `/update/workspace/{id}/disconnect`** to subscribers of
+  `/updates` (5.6.6). After a close, the TCP connection stays up and a thump answers `error`. A
+  reopened workspace keeps its ID.
+- **Edits that change what another cue shows are announced only for the edited cue** (5.6.6):
+  renaming the target of an unnamed cue (its `listName` is "fade " and the target's), or the
+  pre-wait of a cue in a timeline group (the group's `duration`). `moveCartCue` announces only the
+  cart, not the cue whose `cartPosition` changed. `dependents` in `model/sync.go` reads these too.
+- **Deleting a cue list opens a dialog in QLab, and until someone closes it, QLab answers no OSC**
+  (5.6.6). Sessions lose their connection at the next heartbeat. Never send it from tools.
+- A new workspace can have a passcode from the start: connecting without it gives `ok:` with nothing
+  granted (5.6.6).
+- Not measured yet: whether renaming a video stage sends an update.
 
 `fakeQLab` in `fake_test.go` reproduces these quirks over TCP and UDP. If real QLab turns out to behave
 differently, change the fake to match it and confirm with `qlabscan` against real QLab.
