@@ -103,8 +103,8 @@ complete remote in the terminal.
   2 minutes (`ReconnectFor`), enough for a QLab restart. If that fails, `Done()`
   closes and `Err()` says why. To try again, `Open` a new session.
 - `FrontWorkspace` leaves the choice to QLab. With several workspaces open on one
-  port, QLab 5.6.6 picks the one opened first, not the one in front, so use
-  `WorkspaceID` then. Reconnecting always goes back to the same workspace.
+  port it can pick any of them, not only the one in front, so use `WorkspaceID`
+  then. Reconnecting always goes back to the same workspace.
 - A wrong passcode is never retried.
 - Callbacks run one at a time, away from the network code. They may block, and
   may call `Request` or `Close`.

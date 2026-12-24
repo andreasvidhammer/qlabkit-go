@@ -230,8 +230,8 @@ All found by live measurement on 5.6.2, 5.6.3 and 5.6.6. The client depends on t
   bare `ok` (the documented form) is accepted with unknown permissions, but never satisfies
   `Options.Require`.
 - **A bare `/connect` leaves the choice of workspace to QLab.** With two open on one port, 5.6.6
-  picks the first in the `/workspaces` list, which is the one opened first, and not the one in
-  front. Its `/reply/connect` names it in `workspace_id`. That ID is then used for the
+  picks the first in the `/workspaces` list. That list follows neither the order of opening nor
+  which one is in front. Its `/reply/connect` names it in `workspace_id`. That ID is then used for the
   `/workspace/{id}/thump` heartbeat. Without a passcode, `/connect` takes no argument at all:
   `/connect ""` is a different message on the wire.
 - **`/updates` is application-level.** `/workspace/{id}/updates` replies `error`.

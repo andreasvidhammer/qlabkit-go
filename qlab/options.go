@@ -16,8 +16,8 @@ type Scope struct {
 
 var (
 	// FrontWorkspace sends a bare /connect, which leaves the choice to QLab. It
-	// is the zero Scope. If several workspaces are open on the port, QLab 5.6.6
-	// picks the one that has been open longest, not the one in front: use
+	// is the zero Scope. If several workspaces are open on the port, there is no
+	// telling which one it picks, and it need not be the one in front: use
 	// WorkspaceID then. A Session stays with the workspace it got, and
 	// reconnects to that one.
 	FrontWorkspace = Scope{}
